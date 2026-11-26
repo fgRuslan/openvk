@@ -15,6 +15,7 @@ class Album extends MediaCollection
     protected $relTableName    = "album_relations";
     protected $entityTableName = "photos";
     protected $entityClassName = 'openvk\Web\Models\Entities\Photo';
+    protected $hasVirtualIdColumns = false;
 
     protected $specialNames = [
         16 => "_avatar_album",
@@ -50,9 +51,9 @@ class Album extends MediaCollection
         return (new Photos())->get($cover);
     }
 
-    public function getPhotos(int $page = 1, ?int $perPage = null): \Traversable
+    public function getPhotos(int $page = 1, ?int $perPage = null, bool $rev = false): \Traversable
     {
-        return $this->fetch($page, $perPage);
+        return $this->fetch($page, $perPage, $rev);
     }
 
     public function getPhotosCount(): int
@@ -75,7 +76,7 @@ class Album extends MediaCollection
         return $this->has($photo);
     }
 
-    public function canBeViewedBy(?User $user = null): bool
+    public function canBeViewedBy(?User $user = null, bool $allowModeration = true): bool
     {
         if ($this->isDeleted()) {
             return false;
@@ -84,7 +85,7 @@ class Album extends MediaCollection
         $owner = $this->getOwner();
 
         if (get_class($owner) == "openvk\\Web\\Models\\Entities\\User") {
-            return $owner->canBeViewedBy($user) && $owner->getPrivacyPermission('photos.read', $user);
+            return $owner->canBeViewedBy($user, true, $allowModeration) && $owner->getPrivacyPermission('photos.read', $user, $allowModeration);
         } else {
             return $owner->canBeViewedBy($user);
         }
@@ -94,21 +95,23 @@ class Album extends MediaCollection
     {
         $res = (object) [];
 
-        $res->id              = $this->getId();
-        $res->thumb_id        = !is_null($this->getCoverPhoto()) ? $this->getCoverPhoto()->getId() : '0';
-        $res->owner_id        = $this->getOwner()->getRealId();
-        $res->title           = $this->getName();
-        $res->description     = $this->getDescription();
-        $res->created         = $this->getCreationTime()->timestamp();
-        $res->updated         = $this->getEditTime() ? $this->getEditTime()->timestamp() : $res->created;
-        $res->size            = $this->size();
+        $res->id              = (int) $this->getId();
+        $res->aid             = (int) $this->getId();
+        $res->thumb_id        = !is_null($this->getCoverPhoto()) ? (int) $this->getCoverPhoto()->getId() : 0;
+        $res->owner_id        = (int) $this->getOwner()->getRealId();
+        $res->title           = (string) ($this->getName() ?? "");
+        $res->description     = (string) ($this->getDescription() ?? "");
+        $res->created         = (int) $this->getCreationTime()->timestamp();
+        $res->updated         = (int) ($this->getEditTime() ? $this->getEditTime()->timestamp() : $res->created);
+        $res->size            = (int) $this->size();
+        $res->privacy         = 0;
         $res->privacy_comment = 1;
         $res->upload_by_admins_only = 1;
         $res->comments_disabled = 0;
         $res->can_upload      = (int) $this->canBeModifiedBy($user); # thisUser недоступен в entities
-        if ($need_covers) {
-            $res->thumb_src   = $this->getCoverURL();
+        $res->thumb_src       = (string) ($this->getCoverURL() ?? "");
 
+        if ($need_covers) {
             if ($photo_sizes) {
                 $res->sizes   = !is_null($this->getCoverPhoto()) ? $this->getCoverPhoto()->getVkApiSizes() : null;
             }

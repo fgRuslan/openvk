@@ -24,7 +24,7 @@
 {block header}
     <a href="{$user->getURL()}">{$user->getCanonicalName()}</a>
     »
-    <a href="/videos{$user->getId()}">{_videos}</a>
+    <a href="/videos{$user->getRealId()}">{_videos}</a>
     »
     {_video}
 {/block}
@@ -56,18 +56,20 @@
                         |
                         {var $liked = $video->hasLikeFrom($thisUser)}
                         {var $likesCount = $video->getLikesCount()}
+                        {if !($readOnly ?? false)}
                         <div class='like_wrap tidy'>
                             <a href="/video{$video->getPrettyId()}/like?hash={rawurlencode($csrfToken)}" class="post-like-button" data-liked="{(int) $liked}" data-likes="{$likesCount}" data-id="{$video->getPrettyId()}" data-type='video'>
                                 <div class="heart" id="{if $liked}liked{/if}"></div>
                                 <span class="likeCnt">{if $likesCount > 0}{$likesCount}{/if}</span>
                             </a>
                         </div>
+                        {/if}
                     {/if}
                 </div>
             </div>
 
             <hr/>
-        
+
             <div class="media-page-wrapper-details">
                 <div class='media-page-wrapper-comments' id="comments">
                     {include "../components/comments.latte",
@@ -75,26 +77,25 @@
                             count => $cCount,
                             page => $cPage,
                             model => "videos",
-                            parent => $video}
+                            parent => $video,
+                            readOnly => ($readOnly ?? false)}
                 </div>
                 <div class='media-page-wrapper-actions'>
-                    <a href="{$user->getURL()}" class='media-page-author-block'>
-                        <img class='cCompactAvatars' src="{$user->getAvatarURL('miniscule')}">
-
-                        <div class='media-page-author-block-name'>
-                            <b>{$user->getCanonicalName()}</b>
-                        </div>
-                    </a>
+                    {include "../components/postable/postable_mark.latte", owner => $video->getOwner(), item => $video}
 
                     <div>
-                        <div n:if="isset($thisUser) && $thisUser->getId() === $user->getId()">
-                            <a href="/video{$video->getPrettyId()}/edit" class="profile_link" style="display:block;width:96%;">
+                        <div n:if="isset($thisUser) && $video->canBeModifiedBy($thisUser)">
+                            <a onclick="edit_video(event)" href="/video{$video->getPrettyId()}/edit" class="profile_link" style="display:block;width:96%;">
                                 {_edit}
                             </a>
                             <a id='_videoDelete' href="/video{$video->getPrettyId()}/remove" class="profile_link" style="display:block;width:96%;">
                                 {_delete}
                             </a>
                         </div>
+                        {if $video->canCloseComments($thisUser)}
+                            <a n:if="!$video->isCommentsClosed()" onclick="onCloseCommentsClick(event, true, {$video->getPrettyId()}, 'video')" class="profile_link" style="display:block;width:96%;">{_close_post_comments}</a>
+                            <a n:if="$video->isCommentsClosed()" onclick="onCloseCommentsClick(event, false, {$video->getPrettyId()}, 'video')" class="profile_link" style="display:block;width:96%;">{_open_post_comments}</a>
+                        {/if}
                         <a n:if="isset($thisUser)" onclick="javascript:repost({$video->getPrettyId()}, 'video')" class="profile_link" style="display:block;width:96%;">
                             {_share}
                         </a>
@@ -111,7 +112,7 @@
                 </div>
             </div>
         </div>
-        
-        
+
+
     </div>
 {/block}

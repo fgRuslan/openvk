@@ -39,6 +39,7 @@ class Notifications implements Handler
 
             if (is_null($this->user)) {
                 $reject(1997, "User not authorized"); # hong kong 97 reference
+                return;
             }
 
             $userId = $this->user->getId();
@@ -64,6 +65,7 @@ class Notifications implements Handler
             $notification = $this->notifs->fromArray((array) $payload);
 
             if (!$notification) {
+                $session->set("notifs_cursor", $newCursor);
                 $reject(1982, "Server Error");
                 return;
             }
@@ -75,7 +77,7 @@ class Notifications implements Handler
             $latte->addExtension(new \Latte\Essential\TranslatorExtension(tr(...)));
 
             $userModel = $notification->getModel(1);
-            if (!method_exists($userModel, "getAvatarUrl")) {
+            if (!$userModel || !is_callable([$userModel, "getAvatarUrl"])) {
                 $userModel = $notification->getModel(0);
             }
 
@@ -83,20 +85,27 @@ class Notifications implements Handler
                 $userModel = $userModel->getOwner();
             }
 
-            $body = trim(preg_replace('%(\s){2,}%', "$1", $latte->renderToString($tplId, ["notification" => $notification])));
-            $avatar = $userModel->getAvatarUrl();
+            $avatarUrl = ($userModel && is_callable([$userModel, "getAvatarUrl"]))
+                ? $userModel->getAvatarUrl()
+                : "/assets/packages/static/openvk/img/camera_50.png";
+
+            $body = '';
+            if (file_exists($tplId)) {
+                $body = trim(preg_replace('%(\s){2,}%', "$1", $latte->renderToString($tplId, ["notification" => $notification])));
+            }
 
             $session->set("notifs_cursor", $newCursor);
 
             $resolve([
+                "id"       => $event['id'] ?? (string) ($payload->id ?? hrtime(true)),
                 "title"    => tr("notif_" . $payload->actionCode . "_" . $payload->originModelType . "_" . $payload->targetModelType),
                 "body"     => $body,
-                "ava"      => $avatar,
+                "ava"      => $avatarUrl,
                 "priority" => 1,
             ]);
 
-        } catch (\Exception $e) {
-            $reject(1981, "Redis Error: " . $e->getMessage());
+        } catch (\Throwable $e) {
+            $reject(1981, "Notification Error: " . $e->getMessage());
         }
     }
 }

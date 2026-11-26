@@ -9,6 +9,7 @@ use Chandler\Database\Logs;
 use openvk\Web\Models\Entities\{Voucher, Gift, GiftCategory, User, BannedLink};
 use openvk\Web\Models\Repositories\{Audios,
     ChandlerGroups,
+    Stickers,
     ChandlerUsers,
     Users,
     Clubs,
@@ -31,10 +32,11 @@ final class AdminPresenter extends OpenVKPresenter
     private $bannedLinks;
     private $chandlerGroups;
     private $audios;
+    private $stickers;
     private $context;
     private $logs;
 
-    public function __construct(Users $users, Clubs $clubs, Vouchers $vouchers, Gifts $gifts, BannedLinks $bannedLinks, ChandlerGroups $chandlerGroups, Audios $audios)
+    public function __construct(Users $users, Clubs $clubs, Vouchers $vouchers, Gifts $gifts, BannedLinks $bannedLinks, ChandlerGroups $chandlerGroups, Audios $audios, Stickers $stickers)
     {
         $this->users    = $users;
         $this->clubs    = $clubs;
@@ -43,6 +45,7 @@ final class AdminPresenter extends OpenVKPresenter
         $this->bannedLinks = $bannedLinks;
         $this->chandlerGroups = $chandlerGroups;
         $this->audios = $audios;
+        $this->stickers = $stickers;
 
         $this->context = DatabaseConnection::i()->getContext();
         $this->logs = $this->context->table("ChandlerLogs");
@@ -65,10 +68,17 @@ final class AdminPresenter extends OpenVKPresenter
         }
     }
 
-    private function searchResults(object $repo, &$count)
+    private function searchResults(object $repo, &$count, bool $includeDeleted = false)
     {
         $query = $this->queryParam("q") ?? "";
         $page  = (int) ($this->queryParam("p") ?? 1);
+
+        if ($repo instanceof Users) {
+            $found = $repo->find($query, [], ['type' => 'id', 'invert' => false], $includeDeleted);
+            $count = $found->size();
+
+            return $found->page($page, 20);
+        }
 
         $count = $repo->find($query)->size();
         return $repo->find($query)->page($page, 20);
@@ -174,7 +184,10 @@ final class AdminPresenter extends OpenVKPresenter
 
     public function renderUsers(): void
     {
-        $this->template->users = $this->searchResults($this->users, $this->template->count);
+        $showDeleted = (bool) $this->queryParam("deleted");
+        $this->template->showDeleted = $showDeleted;
+        $this->template->users = $this->searchResults($this->users, $count, $showDeleted);
+        $this->template->count = $count;
     }
 
     public function renderUser(int $id): void
@@ -211,6 +224,7 @@ final class AdminPresenter extends OpenVKPresenter
                     $user->setOnline(intval($this->postParam("online")));
                 }
                 $user->setVerified(empty($this->postParam("verify") ? 0 : 1));
+                $user->setCanCreateStickers(!empty($this->postParam("can_create_stickers")));
                 if ($this->postParam("add-to-group")) {
                     if (!(new ChandlerGroups())->isUserAMember($this->postParam("add-to-group"), $user->getChandlerGUID())) {
                         $query = "INSERT INTO `ChandlerACLRelations` (`user`, `group`) VALUES ('" . $user->getChandlerGUID() . "', '" . $this->postParam("add-to-group") . "')";
@@ -231,7 +245,8 @@ final class AdminPresenter extends OpenVKPresenter
 
     public function renderClubs(): void
     {
-        $this->template->clubs = $this->searchResults($this->clubs, $this->template->count);
+        $this->template->clubs = $this->searchResults($this->clubs, $count);
+        $this->template->count = $count;
     }
 
     public function renderClub(int $id): void
@@ -245,7 +260,13 @@ final class AdminPresenter extends OpenVKPresenter
 
         $this->template->club = $club;
 
-        $this->template->followers = $this->template->club->getFollowers((int) ($this->queryParam("p") ?? 1));
+        if ($this->template->mode === "followers") {
+            $this->template->followers = $this->template->club->getFollowers((int) ($this->queryParam("p") ?? 1), 20);
+            $this->template->count     = $this->template->club->getFollowersCount();
+        } else {
+            $this->template->followers = [];
+            $this->template->count     = 0;
+        }
 
         if ($_SERVER["REQUEST_METHOD"] !== "POST") {
             return;
@@ -334,7 +355,9 @@ final class AdminPresenter extends OpenVKPresenter
         $this->warnIfNoCommerce();
 
         $this->template->act        = $this->queryParam("act") ?? "list";
-        $this->template->categories = iterator_to_array($this->gifts->getCategories((int) ($this->queryParam("p") ?? 1), null, $this->template->count));
+        $count = 0;
+        $this->template->categories = iterator_to_array($this->gifts->getCategories((int) ($this->queryParam("p") ?? 1), null, $count, true));
+        $this->template->count      = $count;
     }
 
     public function renderGiftCategory(string $slug, int $id): void
@@ -355,8 +378,22 @@ final class AdminPresenter extends OpenVKPresenter
             $cat = new GiftCategory();
         }
 
+        if ($this->queryParam("act") === "toggle") {
+            $this->assertNoCSRF();
+            if ($gen) {
+                $this->notFound();
+            }
+
+            $cat->setUnlisted(!$cat->isUnlisted());
+            $cat->save();
+
+            $this->flash("succ", tr($cat->isUnlisted() ? "admin_hidden_from_catalog" : "admin_returned_to_catalog"));
+            $this->redirect($this->giftsReturnPath("/admin/gifts/" . $cat->getSlug() . "." . $cat->getId() . ".meta"));
+        }
+
         $this->template->form = (object) [];
-        $this->template->form->id        = $id;
+        $this->template->form->id       = $id;
+        $this->template->form->unlisted = $gen ? false : $cat->isUnlisted();
         $this->template->form->languages = [];
         foreach (getLanguages() as $language) {
             $language = (object) $language;
@@ -393,6 +430,9 @@ final class AdminPresenter extends OpenVKPresenter
             }
         }
 
+        $cat->setUnlisted(!is_null($this->postParam("unlisted")));
+        $cat->save();
+
         $this->redirect("/admin/gifts/" . $cat->getSlug() . "." . $cat->getId() . ".meta");
     }
 
@@ -408,7 +448,9 @@ final class AdminPresenter extends OpenVKPresenter
         }
 
         $this->template->cat   = $cat;
-        $this->template->gifts = iterator_to_array($cat->getGifts((int) ($this->queryParam("p") ?? 1), null, $this->template->count));
+        $count = 0;
+        $this->template->gifts = iterator_to_array($cat->getGifts((int) ($this->queryParam("p") ?? 1), 20, $count, true));
+        $this->template->count = $count;
     }
 
     public function renderGift(int $id): void
@@ -426,6 +468,18 @@ final class AdminPresenter extends OpenVKPresenter
 
                 $gift->delete();
                 $this->flashFail("succ", tr("admin_gift_moved_successfully"), tr("admin_gift_moved_to_recycle"));
+                break;
+            case "toggle":
+                $this->assertNoCSRF();
+                if (!$gift) {
+                    $this->notFound();
+                }
+
+                $gift->setUnlisted(!$gift->isUnlisted());
+                $gift->save();
+
+                $this->flash("succ", tr($gift->isUnlisted() ? "admin_hidden_from_catalog" : "admin_returned_to_catalog"));
+                $this->redirect($this->giftsReturnPath("/admin/gifts/id" . $gift->getId()));
                 break;
             case "copy":
             case "move":
@@ -459,12 +513,13 @@ final class AdminPresenter extends OpenVKPresenter
                 }
 
                 $this->template->form = (object) [];
-                $this->template->form->id     = $id;
-                $this->template->form->name   = $gen ? "New Gift (1)" : $gift->getName();
-                $this->template->form->price  = $gen ? 0 : $gift->getPrice();
-                $this->template->form->usages = $gen ? 0 : $gift->getUsages();
-                $this->template->form->limit  = $gen ? -1 : ($gift->getLimit() === INF ? -1 : $gift->getLimit());
-                $this->template->form->pic    = $gen ? null : $gift->getImage(Gift::IMAGE_URL);
+                $this->template->form->id       = $id;
+                $this->template->form->name     = $gen ? "New Gift (1)" : $gift->getName();
+                $this->template->form->price    = $gen ? 0 : $gift->getPrice();
+                $this->template->form->usages   = $gen ? 0 : $gift->getUsages();
+                $this->template->form->limit    = $gen ? -1 : ($gift->getLimit() === INF ? -1 : $gift->getLimit());
+                $this->template->form->pic      = $gen ? null : $gift->getImage(Gift::IMAGE_URL);
+                $this->template->form->unlisted = $gen ? false : $gift->isUnlisted();
 
                 if ($_SERVER["REQUEST_METHOD"] !== "POST") {
                     return;
@@ -477,6 +532,7 @@ final class AdminPresenter extends OpenVKPresenter
                 $gift->setName($this->postParam("name"));
                 $gift->setPrice((int) $this->postParam("price"));
                 $gift->setUsages((int) $this->postParam("usages"));
+                $gift->setUnlisted(!is_null($this->postParam("unlisted")));
                 if (isset($_FILES["pic"]) && $_FILES["pic"]["error"] === UPLOAD_ERR_OK) {
                     if (!$gift->setImage($_FILES["pic"]["tmp_name"])) {
                         $this->flashFail("err", tr("error_when_saving_gift"), tr("error_when_saving_gift_bad_image"));
@@ -499,6 +555,14 @@ final class AdminPresenter extends OpenVKPresenter
         }
     }
 
+    private function giftsReturnPath(string $fallback): string
+    {
+        $ret = (string) ($this->queryParam("ret") ?? "");
+
+        return str_starts_with($ret, "/admin/gifts") ? $ret : $fallback;
+    }
+
+    /** @phpstan-latte-ignore route placeholder without a template */
     public function renderFiles(): void {}
 
     public function renderQuickBan(int $id): void
@@ -545,6 +609,19 @@ final class AdminPresenter extends OpenVKPresenter
         $user->setBlock_Reason(null);
         // $user->setUnblock_time(NULL);
         $user->save();
+        exit(json_encode([ "success" => true ]));
+    }
+
+    public function renderReactivate(int $id): void
+    {
+        $this->assertNoCSRF();
+
+        $user = $this->users->get($id);
+        if (!$user || !$user->isDeactivated()) {
+            exit(json_encode([ "error" => "User is not deactivated" ]));
+        }
+
+        $user->reactivate();
         exit(json_encode([ "success" => true ]));
     }
 
@@ -810,10 +887,11 @@ final class AdminPresenter extends OpenVKPresenter
     {
         $this->template->mode = in_array($this->queryParam("act"), ["audios", "playlists"]) ? $this->queryParam("act") : "audios";
         if ($this->template->mode === "audios") {
-            $this->template->audios = $this->searchResults($this->audios, $this->template->count);
+            $this->template->audios = $this->searchResults($this->audios, $count);
         } else {
-            $this->template->playlists = $this->searchPlaylists($this->template->count);
+            $this->template->playlists = $this->searchPlaylists($count);
         }
+        $this->template->count = $count;
     }
 
     public function renderEditMusic(int $audio_id): void
@@ -890,8 +968,230 @@ final class AdminPresenter extends OpenVKPresenter
             $this->template->obj_type = $obj_type;
         }
 
+        $page = (int) ($this->queryParam("p") ?? 1);
         $logs = iterator_to_array((new Logs())->search($filter));
-        $this->template->logs = $logs;
+        $this->template->logs  = array_slice($logs, ($page - 1) * 20, 20);
+        $this->template->count = sizeof($logs);
         $this->template->object_types = (new Logs())->getTypes();
+    }
+
+    public function renderStickerPacks(): void
+    {
+        $page  = (int) ($this->queryParam("p") ?? 1);
+        $count = 0;
+        $this->template->packs = iterator_to_array($this->stickers->getAllPacks($page, null, $count));
+        $this->template->count = $count;
+    }
+
+    public function renderStickerPack(int $id): void
+    {
+        $gen  = false;
+        $pack = $this->stickers->getPack($id);
+        if (!$pack) {
+            $gen  = true;
+            $pack = $this->stickers->createPack("New Pack", "pack-" . time(), time(), $this->user->identity);
+            $this->redirect("/admin/stickers/id" . $pack->getId());
+        }
+
+        $this->template->form = (object) [];
+        $this->template->form->id          = $id;
+        $this->template->form->name        = $pack->getName();
+        $this->template->form->description = $pack->getDescription() ?? "";
+        $this->template->form->slug        = $pack->getSlug();
+        $this->template->form->price       = $pack->getPrice();
+        $this->template->form->coins       = $pack->getBalance();
+        $this->template->form->end_time    = $pack->getEndTime();
+        $this->template->form->unlisted    = $pack->isUnlisted();
+        $this->template->form->author      = $pack->getAuthor() ?? "";
+        $this->template->form->author_id   = $pack->getAuthorId();
+        $this->template->form->author_url  = $pack->getAuthorUrl() ?? "";
+        $this->template->form->owner_id    = $pack->getOwnerId();
+        $this->template->form->main_sticker = $pack->getMainSticker();
+        $this->template->form->gift_sticker = $pack->getGiftSticker();
+
+        $this->template->pack           = $pack;
+        $this->template->gift           = $pack->getGift();
+        $this->template->giftStickerIds = $pack->getGiftStickerIds();
+
+        $page = (int) ($this->queryParam("sp") ?? 1);
+        $this->template->stickers = iterator_to_array($pack->getStickers($page, null, $this->template->stickerCount));
+        $this->template->stickerCount = $pack->getStickersCount();
+
+        if ($this->queryParam("act") === "regenerate_gift") {
+            $this->assertNoCSRF();
+            try {
+                $pack->regenerateGiftImage();
+                $this->flash("succ", tr("stickers_gift_regenerated"), "");
+            } catch (\Throwable $e) {
+                $this->flashFail("err", tr("error"), $e->getMessage());
+            }
+            $this->redirect("/admin/stickers/id" . $pack->getId());
+            return;
+        }
+
+        if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+            return;
+        }
+
+        $this->assertNoCSRF();
+
+        $pack->setName($this->postParam("name"));
+        $pack->setDescription($this->postParam("description"));
+        $pack->setSlug($this->postParam("slug"));
+        $pack->setPrice((int) $this->postParam("price"));
+        $pack->setCoins((float) ($this->postParam("coins") ?? 0));
+        $pack->setUnlisted(!empty($this->postParam("unlisted")));
+        $pack->setAuthor($this->postParam("author"));
+        $pack->setAuthorId($this->postParam("author_id"));
+        $pack->setAuthorUrl($this->postParam("author_url"));
+
+        $endTime = $this->postParam("end_time");
+        $pack->setEndTime(!empty($endTime) ? (int) $endTime : null);
+
+        $chosenCoverId = (int) ($this->postParam("main_sticker_id") ?? 0);
+        if ($chosenCoverId > 0) {
+            $stk = $this->stickers->get($chosenCoverId);
+            if ($stk && (int) $stk->getPackId() === $pack->getId()) {
+                $pack->setMainSticker($stk);
+            }
+        }
+
+        $giftStickers = $_POST["gift_stickers"] ?? null;
+        if (is_array($giftStickers)) {
+            $giftStickers = array_slice(array_values(array_filter(array_map("intval", $giftStickers))), 0, 3);
+            $pack->setGiftStickerIds($giftStickers);
+        }
+
+        $pack->save();
+
+        if ($pack->getMainSticker() || $pack->getStickersCount() > 0) {
+            try {
+                $pack->regenerateGiftImage();
+            } catch (\Throwable $e) {
+            }
+        }
+
+        $this->flash("succ", tr("admin_stickerpack_saved"), tr("admin_stickerpack_saved_desc"));
+        $this->redirect("/admin/stickers/id" . $pack->getId());
+    }
+
+    public function renderAddSticker(int $id): void
+    {
+        $pack = $this->stickers->getPack($id);
+        if (!$pack) {
+            $this->notFound();
+        }
+
+        if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+            $this->badRequest();
+        }
+
+        if (!isset($_FILES["sticker"])) {
+            $this->flashFail("err", tr("error"), tr("admin_sticker_upload_failed"));
+        }
+
+        $emojis = $_POST["emoji"] ?? [];
+        $emojis = is_array($emojis) ? $emojis : [$emojis];
+
+        $fileCount = 0;
+        $successCount = 0;
+        foreach ($_FILES["sticker"]["tmp_name"] as $idx => $tmpName) {
+            if ($_FILES["sticker"]["error"][$idx] !== UPLOAD_ERR_OK) {
+                continue;
+            }
+
+            $fileCount++;
+            $emoji = $emojis[$idx] ?? "";
+            $sticker = $this->stickers->createSticker($emoji);
+
+            if ($sticker->saveImage($tmpName)) {
+                $pack->addSticker($sticker);
+                $successCount++;
+            } else {
+                $sticker->delete(true);
+            }
+        }
+
+        if ($successCount === 0) {
+            $this->flashFail("err", tr("error"), tr("admin_sticker_image_bad"));
+        }
+
+        $this->flash("succ", tr("admin_sticker_added"), tr("admin_sticker_added_desc", $successCount));
+        $this->redirect("/admin/stickers/id" . $pack->getId());
+    }
+
+    public function renderSticker(int $id, int $stickerId): void
+    {
+        $pack = $this->stickers->getPack($id);
+        $sticker = $this->stickers->get($stickerId);
+
+        if (!$pack || !$sticker) {
+            $this->notFound();
+        }
+
+        $act = $this->queryParam("act") ?? "edit";
+        switch ($act) {
+            case "delete":
+                $this->assertNoCSRF();
+                $pack->removeSticker($sticker);
+                $sticker->delete();
+                $this->flash("succ", tr("admin_sticker_deleted"), "");
+                $this->redirect("/admin/stickers/id" . $pack->getId());
+                break;
+            case "edit":
+            default:
+                $this->template->pack   = $pack;
+                $this->template->sticker = $sticker;
+                $this->template->form   = (object) [
+                    "id"      => $sticker->getId(),
+                    "emoji"   => $sticker->getEmoji(),
+                    "pic_128" => $sticker->getImageUrl(128),
+                    "pic_256" => $sticker->getImageUrl(256),
+                ];
+
+                if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+                    return;
+                }
+
+                $this->assertNoCSRF();
+                $sticker->setEmoji($_POST["emoji"] ?? "");
+                $sticker->setUnlisted(!empty($this->postParam("unlisted")));
+
+                if (isset($_FILES["pic"]) && $_FILES["pic"]["error"] === UPLOAD_ERR_OK) {
+                    $sticker->saveImage($_FILES["pic"]["tmp_name"]);
+                }
+
+                $sticker->save();
+                $this->flash("succ", tr("admin_sticker_saved"), "");
+                $this->redirect("/admin/stickers/id" . $pack->getId() . "/sticker/" . $sticker->getId());
+                break;
+        }
+    }
+
+    public function renderUploadStickerOutline(int $id, int $stickerId): void
+    {
+        $pack   = $this->stickers->getPack($id);
+        $sticker = $this->stickers->get($stickerId);
+
+        if (!$pack || !$sticker) {
+            $this->notFound();
+        }
+
+        if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+            $this->badRequest();
+        }
+
+        $this->assertNoCSRF();
+
+        if (!isset($_FILES["outline"]) || $_FILES["outline"]["error"] !== UPLOAD_ERR_OK) {
+            $this->flashFail("err", tr("error"), tr("admin_sticker_upload_failed"));
+        }
+
+        if (!$sticker->saveOutline($_FILES["outline"]["tmp_name"])) {
+            $this->flashFail("err", tr("error"), tr("admin_sticker_image_bad"));
+        }
+
+        $this->flash("succ", tr("admin_sticker_outline_uploaded"), "");
+        $this->redirect("/admin/stickers/id" . $pack->getId() . "/sticker/" . $sticker->getId());
     }
 }

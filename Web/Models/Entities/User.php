@@ -5,10 +5,16 @@ declare(strict_types=1);
 namespace openvk\Web\Models\Entities;
 
 use morphos\Gender;
+use openvk\Web\Util\IMBroker;
+use openvk\Web\Util\Cache;
+use openvk\Web\Util\ModerationContext;
 use openvk\Web\Themes\{Themepack, Themepacks};
 use openvk\Web\Util\DateTime;
 use openvk\Web\Models\RowModel;
-use openvk\Web\Models\Entities\{Photo, Message, Correspondence, Gift, Audio};
+use openvk\Web\Models\Entities\{Photo, Gift, Audio};
+use openvk\Web\Models\Entities\Relationships\Blacklist;
+use openvk\Web\Models\Privacy\PrivacySettings;
+use openvk\Web\Models\Entities\Messages\{Message, Correspondence};
 use openvk\Web\Models\Repositories\{Applications, Bans, Comments, Notes, Posts, Users, Clubs, Albums, Gifts, Notifications, Videos, Photos};
 use openvk\Web\Models\Exceptions\InvalidUserNameException;
 use Nette\Database\Table\ActiveRow;
@@ -38,6 +44,14 @@ class User extends RowModel
     public const PRIVACY_ONLY_REGISTERED = 2;
     public const PRIVACY_EVERYONE        = 3;
 
+    private const WRITE_PRIVACY_SETTINGS = [
+        "friends.add",
+        "wall.write",
+        "messages.write",
+        "messages.add_to_chats",
+        "gifts.send",
+    ];
+
     public const NSFW_INTOLERANT    = 0;
     public const NSFW_TOLERANT      = 1;
     public const NSFW_FULL_TOLERANT = 2;
@@ -49,8 +63,11 @@ class User extends RowModel
     protected function _abstractRelationGenerator(string $filename, int $page = 1, int $limit = 6): \Traversable
     {
         $id     = $this->getId();
+        $page   = max(1, $page);
+        $limit  = max(1, $limit);
+        $offset = ($page - 1) * $limit;
         $query  = "SELECT id FROM\n" . file_get_contents(__DIR__ . "/../sql/$filename.tsql");
-        $query .= "\n LIMIT " . $limit . " OFFSET " . (($page - 1) * $limit);
+        $query .= "\n LIMIT " . $limit . " OFFSET " . $offset;
 
         $ids = [];
         $rels = DatabaseConnection::i()->getConnection()->query($query, $id, $id);
@@ -86,7 +103,7 @@ class User extends RowModel
         return $this->getRecord()->style;
     }
 
-    public function getTheme(): ?Themepack
+    public function getTheme(): ?object
     {
         return Themepacks::i()[$this->getStyle()] ?? null;
     }
@@ -134,11 +151,15 @@ class User extends RowModel
     public function getAvatarUrl(string $size = "miniscule", $avPhoto = null): string
     {
         $serverUrl = ovk_scheme(true) . $_SERVER["HTTP_HOST"];
+        $moderationViewerId = ModerationContext::getViewerId();
+        $showRealAvatar = $moderationViewerId !== null && $moderationViewerId !== $this->getId();
 
-        if ($this->getRecord()->deleted) {
-            return "$serverUrl/assets/packages/static/openvk/img/camera_200.png";
-        } elseif ($this->isBanned()) {
-            return "$serverUrl/assets/packages/static/openvk/img/banned.jpg";
+        if (!$showRealAvatar) {
+            if ($this->getRecord()->deleted) {
+                return "$serverUrl/assets/packages/static/openvk/img/camera_200.png";
+            } elseif ($this->isBanned()) {
+                return "$serverUrl/assets/packages/static/openvk/img/banned.jpg";
+            }
         }
 
         if (!$avPhoto) {
@@ -146,6 +167,12 @@ class User extends RowModel
         }
 
         if (is_null($avPhoto)) {
+            if ($this->getRecord()->deleted) {
+                return "$serverUrl/assets/packages/static/openvk/img/camera_200.png";
+            } elseif ($this->isBanned()) {
+                return "$serverUrl/assets/packages/static/openvk/img/banned.jpg";
+            }
+
             return "$serverUrl/assets/packages/static/openvk/img/camera_200.png";
         } else {
             return $avPhoto->getURLBySizeId($size);
@@ -232,23 +259,29 @@ class User extends RowModel
     {
         if ($fullName) {
             if ($startWithLastName) {
-                $name = $this->getLastName() . " " . $this->getFirstName();
+                $name = $this->getLastName(true) . " " . $this->getFirstName(true);
             } else {
-                $name = $this->getFirstName() . " " . $this->getLastName();
+                $name = $this->getFirstName(true) . " " . $this->getLastName(true);
             }
         } elseif ($startWithLastName == false) {
-            $name = $this->getFirstName();
+            $name = $this->getFirstName(true);
         } else {
-            $name = $this->getLastName();
+            $name = $this->getLastName(true);
         }
 
-        if (!preg_match("/^[А-Яа-яЁё\s-]+$/u", $name)) {
-            return $name;
-        } # name is probably not russian
+        if (preg_match("/^[А-Яа-яЁё\s-]+$/u", $name)) {
+            $inflected = inflectName($name, $case, $this->isFemale() ? Gender::FEMALE : Gender::MALE);
+            if ($inflected) {
+                $name = $inflected;
+            }
+        }
 
-        $inflected = inflectName($name, $case, $this->isFemale() ? Gender::FEMALE : Gender::MALE);
+        $tsn = tr("__transNames");
+        if ($tsn !== "@__transNames" && !empty($tsn)) {
+            return mb_convert_case(transliterator_transliterate($tsn, $name), MB_CASE_TITLE);
+        }
 
-        return $inflected ?: $name;
+        return $name;
     }
 
     public function getCanonicalName(): string
@@ -417,6 +450,24 @@ class User extends RowModel
     public function getMaritalStatus(): int
     {
         return $this->getRecord()->marital_status;
+    }
+
+    // very dirty hack
+    public function getMaritalStatusForAPI(): int
+    {
+        $status = $this->getMaritalStatus();
+        switch ($status) {
+            case 5:
+                return 8;
+            case 6:
+                return 7; // six seveeeeeen
+            case 7:
+                return 5;
+            case 8:
+                return 6;
+            default:
+                return $status;
+        }
     }
 
     public function getLocalizedMaritalStatus(?bool $prefix = false): string
@@ -590,6 +641,7 @@ class User extends RowModel
                 "docs",
                 "fave",
                 "events",
+                "stickers",
             ],
         ])->get($id);
     }
@@ -598,38 +650,37 @@ class User extends RowModel
     {
         return (int) bmask($this->getRecord()->privacy, [
             "length"   => 2,
-            "mappings" => [
-                "page.read",
-                "page.info.read",
-                "groups.read",
-                "photos.read",
-                "videos.read",
-                "notes.read",
-                "friends.read",
-                "friends.add",
-                "wall.write",
-                "messages.write",
-                "audios.read",
-                "likes.read",
-            ],
+            "mappings" => PrivacySettings::getPossibleSettings(),
         ])->get($id);
     }
 
-    public function getPrivacyPermission(string $permission, ?User $user = null): bool
+    public function getPrivacyPermission(string $permission, ?User $user = null, bool $moderationBypass = true): bool
     {
+        $isWrite = in_array($permission, self::WRITE_PRIVACY_SETTINGS, true);
+
+        if ($this->isReadOnlyFor($user)) {
+            return $moderationBypass && !$isWrite;
+        }
+
+        if ($moderationBypass && !$isWrite && $this->canBypassPrivacy($user)) {
+            return true;
+        }
+
         if ($this->isDeleted() || $this->isBanned()) {
+            return false;
+        }
+
+        if ($user && $user->getId() === $this->getId()) {
+            return true;
+        }
+
+        if (!$this->canBeViewedBy($user, true)) {
             return false;
         }
 
         $permStatus = $this->getPrivacySetting($permission);
         if (!$user) {
             return $permStatus === User::PRIVACY_EVERYONE;
-        } elseif ($user->getId() === $this->getId()) {
-            return true;
-        }
-
-        if (/*$permission != "messages.write" && */!$this->canBeViewedBy($user, true)) {
-            return false;
         }
 
         switch ($permStatus) {
@@ -683,6 +734,15 @@ class User extends RowModel
             "percent"  => $percent,
             "unfilled" => $unfilled,
         ];
+    }
+
+    public function isFriendsWith(User $us): bool
+    {
+        if ($us->getRealId() === $this->getId()) {
+            return false;
+        }
+
+        return $this->getSubscriptionStatus($us) === User::SUBSCRIPTION_MUTUAL;
     }
 
     public function getFriends(int $page = 1, int $limit = 6): \Traversable
@@ -767,29 +827,61 @@ class User extends RowModel
     {
         $users = new Users();
 
-        $friends = $this->getRecommendedFriendsQuery()->limit($limit, ($page - 1) * $limit)->order($order);
-        foreach ($friends->fetchAll() as $friend) {
-            yield $users->toUser($friend);
+        $ids = Cache::remember(
+            "recs:" . $this->getId() . ":$page:$limit:" . md5($order),
+            900,
+            function () use ($page, $limit, $order): array {
+                $ids = [];
+                foreach ($this->getRecommendedFriendsQuery()->limit($limit, ($page - 1) * $limit)->order($order)->fetchAll() as $friend) {
+                    $ids[] = (int) $friend->id;
+                }
+
+                return $ids;
+            }
+        );
+
+        foreach ($ids as $id) {
+            $user = $users->get($id);
+            if ($user) {
+                yield $user;
+            }
         }
     }
 
     public function getFriendsBday(bool $today): array
     {
-        $users = $this->_abstractRelationGenerator($today ? "get-bday-today" : "get-bday-tomorrow", 1, 3000);
-        $usersFiltered = [];
-        foreach ($users as $u) {
-            if ($u->getPrivacySetting("page.info.read") != 0) {
-                $usersFiltered[] = $u;
+        $ids = Cache::remember(
+            "bday:" . $this->getId() . ($today ? ":today" : ":tomorrow"),
+            max(60, strtotime("tomorrow") - time()),
+            function () use ($today): array {
+                $ids = [];
+                foreach ($this->_abstractRelationGenerator($today ? "get-bday-today" : "get-bday-tomorrow", 1, 3000) as $u) {
+                    if ($u->getPrivacySetting("page.info.read") != 0) {
+                        $ids[] = $u->getRealId();
+                    }
+                }
+
+                return $ids;
+            }
+        );
+
+        $users = [];
+        $repo  = new Users();
+        foreach ($ids as $id) {
+            $user = $repo->get($id);
+            if ($user) {
+                $users[] = $user;
             }
         }
 
-        if (sizeof($usersFiltered) > 0) {
-            return [
-                "isToday" => $today,
-                "users" => $usersFiltered,
-            ];
+        if (sizeof($users) == 0) {
+            return [];
         }
-        return [];
+
+        return [
+            "isToday" => $today,
+            "users"   => $users,
+        ];
     }
 
     public function getUpcomingEvents(): \Traversable
@@ -838,10 +930,60 @@ class User extends RowModel
 
     public function getUnreadMessagesCount(): int
     {
-        return sizeof(DatabaseConnection::i()->getContext()->table("messages")->where(["recipient_id" => $this->getId(), "unread" => 1]));
+
+        try {
+            $broker = IMBroker::i();
+            if (!$broker->isEnabled()) {
+                return 0;
+            }
+
+            $response = $broker->invokeMethod($this->getId(), "im.getUnreadConversations");
+            if (empty($response) || !is_string($response)) {
+                return 0;
+            }
+            $data = json_decode($response, true);
+
+            return (int) ($data['response']['count'] ?? 0);
+
+        } catch (\Exception $e) {
+            error_log("IM Broker error: " . $e->getMessage());
+            return 0;
+        }
     }
 
-    public function getClubs(int $page = 1, bool $admin = false, int $count = OPENVK_DEFAULT_PER_PAGE, bool $offset = false, bool $andEvents = false): \Traversable
+    public function hasActiveDialogueWith(?User $user, bool $requirePeerMessage = true): bool
+    {
+        if (!$user || $user->getId() === $this->getId()) {
+            return false;
+        }
+
+        try {
+            $broker = IMBroker::i();
+            if (!$broker->isEnabled()) {
+                return false;
+            }
+
+            $params = [
+                "peer_id" => $this->getId(),
+            ];
+            if ($requirePeerMessage) {
+                $params["from_peer"] = 1;
+            }
+
+            $response = $broker->invokeMethod($user->getId(), "im.checkPeerExist", $params);
+
+            if (empty($response) || !is_string($response)) {
+                return false;
+            }
+
+            $data = json_decode($response, true);
+            return !empty($data['response']['exists']) || !empty($data['response']['peer_has_written']);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public function getClubs(int $page = 1, bool $admin = false, int $count = OPENVK_DEFAULT_PER_PAGE, bool $offset = false, bool $andEvents = false, bool $messagesEnabled = false): \Traversable
     {
         if (!$offset) {
             $page = ($page - 1) * $count;
@@ -849,9 +991,16 @@ class User extends RowModel
 
         if ($admin) {
             $id     = $this->getId();
-            $query  = "SELECT `id` FROM `groups` WHERE `owner` = ? ";
-            $query .= $andEvents ? "" : "AND `type` = 1 ";
-            $query .= "UNION SELECT `club` as `id` FROM `group_coadmins` WHERE `user` = ?";
+            $query  = "SELECT `g`.`id` FROM `groups` AS `g` WHERE `g`.`owner` = ? ";
+            $query .= $andEvents ? "" : "AND `g`.`type` = 1 ";
+            if ($messagesEnabled) {
+                $query .= "AND `g`.`is_messages_enabled` = 1 AND `g`.`deleted` = 0 AND `g`.`block_reason` IS NULL ";
+            }
+            $query .= "UNION SELECT `g`.`id` FROM `group_coadmins` AS `gc` JOIN `groups` AS `g` ON `g`.`id` = `gc`.`club` WHERE `gc`.`user` = ? ";
+            $query .= $andEvents ? "" : "AND `g`.`type` = 1 ";
+            if ($messagesEnabled) {
+                $query .= "AND `g`.`is_messages_enabled` = 1 AND `g`.`deleted` = 0 AND `g`.`block_reason` IS NULL ";
+            }
             $query .= " LIMIT " . $count . " OFFSET " . $page;
 
             $sel = DatabaseConnection::i()->getConnection()->query($query, $id, $id);
@@ -866,10 +1015,15 @@ class User extends RowModel
         } else {
             $sel = $this->getRecord()
                 ->related("subscriptions.follower")
-                ->limit($count, $page);
+                ->limit($count, $page)
+                ->where("NOT (flags = 1 AND target IN (SELECT id FROM groups WHERE closed = 1))");
 
             if (!$andEvents) {
                 $sel = $sel->where("target IN (SELECT id FROM groups WHERE type = ?)", 1);
+            }
+
+            if ($messagesEnabled) {
+                $sel = $sel->where("target IN (SELECT id FROM groups WHERE is_messages_enabled = 1 AND deleted = 0 AND block_reason IS NULL)");
             }
 
             foreach ($sel->where("model", "openvk\\Web\\Models\\Entities\\Club") as $target) {
@@ -883,19 +1037,32 @@ class User extends RowModel
         }
     }
 
-    public function getClubCount(bool $admin = false, bool $andEvents = false): int
+    public function getClubCount(bool $admin = false, bool $andEvents = false, bool $messagesEnabled = false): int
     {
         if ($admin) {
             $id    = $this->getId();
-            $query = "SELECT COUNT(*) AS `cnt` FROM (SELECT `id` FROM `groups` WHERE `owner` = ? ";
-            $query .= $andEvents ? "" : "AND `type` = 1 ";
-            $query .= "UNION SELECT `club` as `id` FROM `group_coadmins` WHERE `user` = ?) u0;";
+            $query = "SELECT COUNT(*) AS `cnt` FROM (SELECT `g`.`id` FROM `groups` AS `g` WHERE `g`.`owner` = ? ";
+            $query .= $andEvents ? "" : "AND `g`.`type` = 1 ";
+            if ($messagesEnabled) {
+                $query .= "AND `g`.`is_messages_enabled` = 1 AND `g`.`deleted` = 0 AND `g`.`block_reason` IS NULL ";
+            }
+            $query .= "UNION SELECT `g`.`id` FROM `group_coadmins` AS `gc` JOIN `groups` AS `g` ON `g`.`id` = `gc`.`club` WHERE `gc`.`user` = ? ";
+            $query .= $andEvents ? "" : "AND `g`.`type` = 1 ";
+            if ($messagesEnabled) {
+                $query .= "AND `g`.`is_messages_enabled` = 1 AND `g`.`deleted` = 0 AND `g`.`block_reason` IS NULL ";
+            }
+            $query .= ") u0;";
 
             return (int) DatabaseConnection::i()->getConnection()->query($query, $id, $id)->fetch()->cnt;
         } else {
             $sel = $this->getRecord()->related("subscriptions.follower");
             $sel = $sel->where("model", "openvk\\Web\\Models\\Entities\\Club")
-                ->where("target IN (SELECT id FROM groups WHERE type = ?)", 1);
+                ->where("target IN (SELECT id FROM groups WHERE type = ?)", 1)
+                ->where("NOT (flags = 1 AND target IN (SELECT id FROM groups WHERE closed = 1))");
+
+            if ($messagesEnabled) {
+                $sel = $sel->where("target IN (SELECT id FROM groups WHERE is_messages_enabled = 1 AND deleted = 0 AND block_reason IS NULL)");
+            }
 
             return sizeof($sel);
         }
@@ -1011,7 +1178,7 @@ class User extends RowModel
 
     public function getGifts(int $page = 1, ?int $perPage = null): \Traversable
     {
-        $gifts = $this->getRecord()->related("gift_user_relations.receiver")->order("sent DESC")->page($page, $perPage ?? OPENVK_DEFAULT_PER_PAGE);
+        $gifts = $this->getRecord()->related("gift_user_relations.receiver")->where("deleted", 0)->order("sent DESC")->page($page, $perPage ?? OPENVK_DEFAULT_PER_PAGE);
         foreach ($gifts as $rel) {
             yield (object) [
                 "id"      => $rel->id,
@@ -1156,6 +1323,25 @@ class User extends RowModel
         return (bool) $this->getRecord()->verified;
     }
 
+    public function canCreateStickers(): bool
+    {
+        if ($this->isAdmin()) {
+            return true;
+        }
+
+        return (bool) ($this->getRecord()->can_create_stickers ?? false);
+    }
+
+    public function rawCanCreateStickers(): bool
+    {
+        return (bool) ($this->getRecord()->can_create_stickers ?? false);
+    }
+
+    public function setCanCreateStickers(bool|int $value): void
+    {
+        $this->stateChanges("can_create_stickers", (int) (bool) $value);
+    }
+
     public function isBanned(): bool
     {
         return !is_null($this->getBanReason());
@@ -1192,9 +1378,9 @@ class User extends RowModel
         return !is_null($this->getPendingPhoneVerification());
     }
 
-    public function gift(User $sender, Gift $gift, ?string $comment = null, bool $anonymous = false): void
+    public function gift(User $sender, Gift $gift, ?string $comment = null, bool $anonymous = false): ActiveRow
     {
-        DatabaseConnection::i()->getContext()->table("gift_user_relations")->insert([
+        return DatabaseConnection::i()->getContext()->table("gift_user_relations")->insert([
             "sender"    => $sender->getId(),
             "receiver"  => $this->getId(),
             "gift"      => $gift->getId(),
@@ -1326,20 +1512,7 @@ class User extends RowModel
     {
         $this->stateChanges("privacy", bmask($this->changes["privacy"] ?? $this->getRecord()->privacy, [
             "length"   => 2,
-            "mappings" => [
-                "page.read",
-                "page.info.read",
-                "groups.read",
-                "photos.read",
-                "videos.read",
-                "notes.read",
-                "friends.read",
-                "friends.add",
-                "wall.write",
-                "messages.write",
-                "audios.read",
-                "likes.read",
-            ],
+            "mappings" => PrivacySettings::getPossibleSettings(),
         ])->set($id, $status)->toInteger());
     }
 
@@ -1361,6 +1534,7 @@ class User extends RowModel
                 "docs",
                 "fave",
                 "events",
+                "stickers",
             ],
         ])->set($id, (int) $status)->toInteger();
 
@@ -1429,9 +1603,16 @@ class User extends RowModel
 
     public function updOnline(string $platform): bool
     {
+        $wasOnline = $this->isOnline();
         $this->setOnline(time());
         $this->setClient_name($platform);
         $this->save(false);
+
+        if (!$wasOnline) {
+            IMBroker::i()->setUserOnline($this->getId());
+        } else {
+            IMBroker::i()->touchUserOnline($this->getId());
+        }
 
         return true;
     }
@@ -1520,6 +1701,17 @@ class User extends RowModel
         return $this->getChandlerUser()->can("access")->model("admin")->whichBelongsTo(null);
     }
 
+    public function canSeeTracy(): bool
+    {
+        $cfg = OPENVK_ROOT_CONF["openvk"]["preferences"]["support"]["canSeeTracy"];
+
+        if (is_array($cfg) && in_array($this->getId(), $cfg)) {
+            return true;
+        }
+
+        return false;
+    }
+
     public function isDead(): bool
     {
         return $this->onlineStatus() == 2;
@@ -1597,21 +1789,21 @@ class User extends RowModel
         return $this->getRecord()->profile_type;
     }
 
-    public function canBeViewedBy(?User $user = null, bool $blacklist_check = true): bool
+    private function canBeViewedByNormally(?User $user = null, bool $blacklist_check = true): bool
     {
+        if ($user && $this->getId() == $user->getId()) {
+            return true;
+        }
+
+        if ($user && $user->isAdmin() && !(OPENVK_ROOT_CONF['openvk']['preferences']['blacklists']['applyToAdmins'] ?? true)) {
+            return true;
+        }
+
+        if ($this->isDeleted() || $this->isBanned()) {
+            return false;
+        }
+
         if (!is_null($user)) {
-            if ($this->getId() == $user->getId()) {
-                return true;
-            }
-
-            if ($user->isAdmin() && !(OPENVK_ROOT_CONF['openvk']['preferences']['blacklists']['applyToAdmins'] ?? true)) {
-                return true;
-            }
-
-            if ($this->isDeleted() || $this->isBanned()) {
-                return false;
-            }
-
             if ($blacklist_check && ($this->isBlacklistedBy($user) || $user->isBlacklistedBy($this))) {
                 return false;
             }
@@ -1619,23 +1811,67 @@ class User extends RowModel
             if ($this->getProfileType() == 0) {
                 return true;
             } else {
-                if ($user->getSubscriptionStatus($this) == User::SUBSCRIPTION_MUTUAL) {
-                    return true;
-                } else {
-                    return false;
-                }
+                return $user->getSubscriptionStatus($this) == User::SUBSCRIPTION_MUTUAL;
             }
 
         } else {
             if ($this->getProfileType() == 0) {
-                if ($this->getPrivacySetting("page.read") == 3) {
-                    return true;
-                } else {
-                    return false;
-                }
+                return $this->getPrivacySetting("page.read") == 3;
             } else {
                 return false;
             }
+        }
+    }
+
+    public function canBeViewedBy(?User $user = null, bool $blacklist_check = true, bool $allowModeration = true): bool
+    {
+        if ($allowModeration && $user && ModerationContext::isActiveFor($user->getId())) {
+            return true;
+        }
+
+        return $this->canBeViewedByNormally($user, $blacklist_check);
+    }
+
+    public function isReadOnlyFor(?User $user = null): bool
+    {
+        if (!$user || $this->getId() === $user->getId() || !ModerationContext::isActiveFor($user->getId())) {
+            return false;
+        }
+
+        if ($this->isDeleted() || $this->isBanned()) {
+            return true;
+        }
+
+        if ($this->isBlacklistedBy($user) || $user->isBlacklistedBy($this)) {
+            return true;
+        }
+
+        if ($this->isClosed()) {
+            return $this->getSubscriptionStatus($user) !== User::SUBSCRIPTION_MUTUAL;
+        }
+
+        return false;
+    }
+
+    public function canBypassPrivacy(?User $user = null): bool
+    {
+        return $user
+            && $this->getId() !== $user->getId()
+            && ModerationContext::isActiveFor($user->getId());
+    }
+
+    public function canReceiveFriendRequestsFrom(?User $user = null): bool
+    {
+        if (!$user || $this->getId() === $user->getId()) {
+            return false;
+        }
+
+        if ($this->isDeleted() || $this->isBanned()) {
+            return false;
+        }
+
+        if ($this->isBlacklistedBy($user) || $user->isBlacklistedBy($this)) {
+            return false;
         }
 
         return true;
@@ -1687,6 +1923,9 @@ class User extends RowModel
         $avatar_photo  = $this->getAvatarPhoto();
         foreach ($fields as $field) {
             switch ($field) {
+                case "can_write_private_message":
+                    $res->can_write_private_message = 1;
+                    break;
                 case 'is_dead':
                     $res->is_dead = $this->isDead();
                     break;
@@ -1708,6 +1947,9 @@ class User extends RowModel
                 case 'photo_max':
                     $res->photo_max = $this->getAvatarUrl('original', $avatar_photo);
                     break;
+                case "photo_base":
+                    $res->photo_base = $this->getAvatarUrl('normal', $avatar_photo);
+                    break;
                 case 'photo_id':
                     $res->photo_id = $avatar_photo ? $avatar_photo->getPrettyId() : null;
                     break;
@@ -1716,9 +1958,6 @@ class User extends RowModel
                     break;
                 case 'reg_date':
                     $res->reg_date = $this->getRegistrationTime()->timestamp();
-                    break;
-                case 'nickname':
-                    $res->nickname = $this->getPseudo();
                     break;
                 case 'nickname':
                     $res->nickname = $this->getPseudo();
@@ -1753,6 +1992,17 @@ class User extends RowModel
                     $res->games = $this->getFavoriteGames();
                     break;
             }
+        }
+
+        if (defined("VKAPI_DECL_VER_MAJOR") && VKAPI_DECL_VER_MAJOR < 5) {
+            $res->uid              = $this->getId();
+            $res->sex              = $this->isFemale() ? 1 : ($this->isNeutral() ? 0 : 2);
+            $res->photo            = $this->getAvatarUrl('miniscule', $avatar_photo);
+            $res->photo_rec        = $this->getAvatarUrl('miniscule', $avatar_photo);
+            $res->photo_medium_rec = $this->getAvatarUrl('tiny', $avatar_photo);
+            $res->photo_50         = $this->getAvatarUrl('miniscule', $avatar_photo);
+            $res->photo_100        = $this->getAvatarUrl('tiny', $avatar_photo);
+            $res->screen_name      = $this->getShortCode() ?? "id" . $this->getId();
         }
 
         return $res;
@@ -1802,28 +2052,53 @@ class User extends RowModel
 
     public function getIgnoredSources(int $offset = 0, int $limit = 10, bool $onlyIds = false)
     {
-        $sources = DatabaseConnection::i()->getContext()->table("ignored_sources")->where("owner", $this->getId())->limit($limit, $offset)->order('id DESC');
+        $userId = $this->getId();
+
+        if ($onlyIds) {
+            $cacheKey = "ignored_sources_ids:{$userId}:{$offset}:{$limit}";
+            $cachedIds = \openvk\Web\Util\Cache::remember($cacheKey, 600, function () use ($userId, $offset, $limit) {
+                $sources = DatabaseConnection::i()->getContext()->table("ignored_sources")->where("owner", $userId)->limit($limit, $offset)->order('id DESC');
+                $output_array = [];
+
+                foreach ($sources as $source) {
+                    $output_array[] = (int) $source->source;
+                }
+
+                return $output_array;
+            });
+
+            return $cachedIds;
+        }
+
+        $cacheKey = "ignored_sources_ids:{$userId}:{$offset}:{$limit}";
+        $cachedIds = \openvk\Web\Util\Cache::remember($cacheKey, 600, function () use ($userId, $offset, $limit) {
+            $sources = DatabaseConnection::i()->getContext()->table("ignored_sources")->where("owner", $userId)->limit($limit, $offset)->order('id DESC');
+            $output_array = [];
+
+            foreach ($sources as $source) {
+                $output_array[] = (int) $source->source;
+            }
+
+            return $output_array;
+        });
+
         $output_array = [];
 
-        foreach ($sources as $source) {
-            if ($onlyIds) {
-                $output_array[] = (int) $source->source;
+        foreach ($cachedIds as $ignored_source_id) {
+            $ignored_source_id = (int) $ignored_source_id;
+            $ignored_source_model = null;
+
+            if ($ignored_source_id > 0) {
+                $ignored_source_model = (new \openvk\Web\Models\Repositories\Users())->get($ignored_source_id);
             } else {
-                $ignored_source_model = null;
-                $ignored_source_id = (int) $source->source;
-
-                if ($ignored_source_id > 0) {
-                    $ignored_source_model = (new Users())->get($ignored_source_id);
-                } else {
-                    $ignored_source_model = (new Clubs())->get(abs($ignored_source_id));
-                }
-
-                if (!$ignored_source_model) {
-                    continue;
-                }
-
-                $output_array[] = $ignored_source_model;
+                $ignored_source_model = (new \openvk\Web\Models\Repositories\Clubs())->get(abs($ignored_source_id));
             }
+
+            if (!$ignored_source_model) {
+                continue;
+            }
+
+            $output_array[] = $ignored_source_model;
         }
 
         return $output_array;
@@ -1840,14 +2115,7 @@ class User extends RowModel
             return false;
         }
 
-        $ctx  = DatabaseConnection::i()->getContext();
-        $data = [
-            "author" => $user->getId(),
-            "target" => $this->getRealId(),
-        ];
-
-        $sub = $ctx->table("blacklist_relations")->where($data);
-        return $sub->count('*') > 0;
+        return Blacklist::isRelated($user->getId(), $this->getRealId());
     }
 
     public function addToBlacklist(?User $user)
@@ -1870,6 +2138,8 @@ class User extends RowModel
             "target"   => $user->getId(),
         ])->delete();
 
+        Blacklist::forgetRelations($this->getRealId(), $user->getRealId());
+
         return true;
     }
 
@@ -1879,6 +2149,8 @@ class User extends RowModel
             "author" => $this->getRealId(),
             "target" => $user->getRealId(),
         ])->delete();
+
+        Blacklist::forgetRelations($this->getRealId(), $user->getRealId());
 
         return true;
     }
@@ -1890,7 +2162,7 @@ class User extends RowModel
 
         foreach ($sources as $source) {
             $entity_id = (int) $source->target ;
-            $entity = (new Users())->get($entity_id);
+            $entity = get_entity_by_id($entity_id);
             if (!$entity) {
                 continue;
             }
@@ -1918,6 +2190,14 @@ class User extends RowModel
             }
         } else {
             $counters = unpack("S" . $count_of_keys, base64_decode($ev_str, true));
+        }
+
+        if ($counters == false) {
+            $counters = [];
+
+            for ($i = 0; $i < $count_of_keys; $i++) {
+                $counters[] = 0;
+            }
         }
 
         return [

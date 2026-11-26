@@ -50,7 +50,7 @@
         </div>
     </div>
     <div id="post_page_main">
-        {include "../components/post.latte", post => $post, forceNoCommentsLink => TRUE, forceNoDeleteLink => TRUE}
+        {include "../components/post.latte", post => $post, forceNoCommentsLink => TRUE, forceNoDeleteLink => TRUE, forceNoLike => ($readOnly ?? false), forceNoShareLink => ($readOnly ?? false)}
         <hr/>
     </div>
     <div id="post_page_meta">
@@ -61,6 +61,7 @@
                  page => $cPage,
                  model => "posts",
                  parent => $post,
+                 readOnly => ($readOnly ?? false),
                  sort => $sort}
     </div>
     <div class="item_links" id="post_acts" style="float: left; min-height: 100px; width: 32%;padding-left: 10px;width: 30%;">
@@ -70,6 +71,11 @@
             {if $thisUser->getId() != $post->getOwner()->getId()}
                 {var $canReport = true}
             {/if}
+        {/if}
+
+        {if $post->canCloseComments($thisUser)}
+            <a n:if="!$post->isCommentsClosed()" onclick="onCloseCommentsClick(event, true, {$post->getPrettyId()}, 'wall')" class="profile_link" style="display:block;width:96%;">{_close_post_comments}</a>
+            <a n:if="$post->isCommentsClosed()" onclick="onCloseCommentsClick(event, false, {$post->getPrettyId()}, 'wall')" class="profile_link" style="display:block;width:96%;">{_open_post_comments}</a>
         {/if}
 
         <a n:if="$canDelete ?? false" id="_ajaxDelete" class="profile_link" style="display:block;width:96%;" href="/wall{$post->getPrettyId()}/delete">{_delete}</a>

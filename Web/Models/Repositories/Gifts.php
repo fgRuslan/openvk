@@ -6,6 +6,7 @@ namespace openvk\Web\Models\Repositories;
 
 use Chandler\Database\DatabaseConnection;
 use openvk\Web\Models\Entities\{Gift, GiftCategory};
+use openvk\Web\Models\Entities\Gifts\SentGift;
 use Nette\Database\Table\ActiveRow;
 
 class Gifts
@@ -45,9 +46,13 @@ class Gifts
         return self::$cache_category[$id] ??= $this->toGiftCategory($this->cats->get($id));
     }
 
-    public function getCategories(int $page, ?int $perPage = null, &$count = nullptr): \Traversable
+    public function getCategories(int $page, ?int $perPage = null, &$count = nullptr, bool $includeUnlisted = false): \Traversable
     {
-        $cats  = $this->cats->where("deleted", false);
+        $cats = $this->cats->where("deleted", false);
+        if (!$includeUnlisted) {
+            $cats = $cats->where("unlisted", false);
+        }
+
         $count = $cats->count();
         $cats  = $cats->page($page, $perPage ?? OPENVK_DEFAULT_PER_PAGE);
         foreach ($cats as $cat) {
@@ -55,9 +60,31 @@ class Gifts
         }
     }
 
-    public function getCategoriesCount(): int
+    public function getCategoriesCount(bool $includeUnlisted = false): int
     {
-        $cats  = $this->cats->where("deleted", false);
+        $cats = $this->cats->where("deleted", false);
+        if (!$includeUnlisted) {
+            $cats = $cats->where("unlisted", false);
+        }
+
         return $cats->count('*');
+    }
+
+    public function getSentGiftById(int $owner_id, int $id): ?SentGift
+    {
+        $rels = $this->context->table("gift_user_relations");
+        $data = $rels->select("*")->where([
+            "receiver" => $owner_id,
+            "id" => $id,
+        ])->fetch();
+
+        if (!$data) {
+            return null;
+        }
+
+        $origGift = $this->get($data->gift);
+        $sentGift = new SentGift($data, $origGift);
+
+        return $sentGift;
     }
 }

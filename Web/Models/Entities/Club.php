@@ -7,7 +7,8 @@ namespace openvk\Web\Models\Entities;
 use openvk\Web\Models\Repositories\{Photos, Topics, Videos, Documents};
 use openvk\Web\Util\DateTime;
 use openvk\Web\Models\RowModel;
-use openvk\Web\Models\Entities\{User, Manager};
+use openvk\Web\Models\Entities\{User, Manager, Chat};
+use openvk\Web\Models\Entities\Relationships\Blacklist;
 use openvk\Web\Models\Repositories\{Users, Clubs, Albums, Managers, Posts};
 use Nette\Database\Table\{ActiveRow, GroupedSelection};
 use Chandler\Database\DatabaseConnection as DB;
@@ -37,14 +38,21 @@ class Club extends RowModel
     public const WALL_OPEN     = 1;
     public const WALL_LIMITED  = 2;
 
+    private $_avatarAlbum = null;
+
     public function getId(): int
     {
         return $this->getRecord()->id;
     }
 
+    public function getAvatarAlbum(): ?Album
+    {
+        return $this->_avatarAlbum ??= (new Albums())->getClubAvatarAlbum($this);
+    }
+
     public function getAvatarPhoto(): ?Photo
     {
-        $avAlbum  = (new Albums())->getClubAvatarAlbum($this);
+        $avAlbum  = $this->getAvatarAlbum();
         $avCount  = $avAlbum->getPhotosCount();
         $avPhotos = $avAlbum->getPhotos($avCount, 1);
 
@@ -174,6 +182,30 @@ class Club extends RowModel
         return (bool) $this->getRecord()->enforce_hiding_from_global_feed;
     }
 
+    public function isMessagesEnabled(): bool
+    {
+        return (bool) $this->getRecord()->is_messages_enabled;
+    }
+
+    public function canWriteMessage(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        $blacklist = $this->getBlacklist();
+        if ($blacklist->isBanned($user)) {
+            return false;
+        }
+
+        return $this->isMessagesEnabled();
+    }
+
+    public function isDeleted(): bool
+    {
+        return (bool) $this->getRecord()->deleted;
+    }
+
     /*
      * Possible types:
      * 1 - Open group
@@ -194,9 +226,15 @@ class Club extends RowModel
         return $this->getStartDate()->timestamp() < time() ? true : false;
     }
 
+    // Returns true if it's closed in any way (closed or private)
     public function isClosed(): bool
     {
-        return $this->getRecord()->closed === 1 ? true : false;
+        return $this->getRecord()->closed !== static::OPEN;
+    }
+
+    public function isPrivate(): bool
+    {
+        return $this->getRecord()->closed === static::PRIVATE;
     }
 
     public function isVerified(): bool
@@ -248,11 +286,26 @@ class Club extends RowModel
 
     public function isSubscriptionAccepted(User $user): bool
     {
-        return !is_null($this->getRecord()->related("subscriptions.follower")->where([
-            "follower" => $this->getId(),
-            "target"   => $user->getId(),
-        ])->fetch());
+        return $this->getRecord()->related("subscriptions.target")->where([
+            "follower" => $user->getId(),
+            "target"   => $this->getId(),
+            "model"    => static::class,
+            "flags"    => 0,
+        ])->count("*") === 1;
         ;
+    }
+    public function isJoinRequestSent(User $user): bool
+    {
+        if ($this->isClosed()) {
+            return $this->getRecord()->related("subscriptions.target")->where([
+                "follower" => $user->getId(),
+                "target"   => $this->getId(),
+                "model"    => static::class,
+                "flags"    => 1,
+            ])->count("*") === 1;
+        } else {
+            return false;
+        }
     }
 
     public function getPostViewStats(bool $unique = false): ?array
@@ -324,17 +377,19 @@ class Club extends RowModel
             "follower" => $user->getId(),
         ])->fetch());
 
-        return $subbed && ($this->getOpennesStatus() === static::CLOSED ? $this->isSubscriptionAccepted($user) : true);
+        return $subbed && ($this->isClosed() ? $this->isSubscriptionAccepted($user) : true);
     }
 
-    public function getFollowersQuery(string $sort = "follower ASC"): GroupedSelection
+    public function getFollowersQuery(string $sort = "follower ASC"): ?GroupedSelection
     {
         $query = $this->getRecord()->related("subscriptions.target");
 
-        if ($this->getOpennesStatus() === static::OPEN) {
+        if ($this->getOpennesStatus() !== static::PRIVATE) {
             $query = $query->where("model", "openvk\\Web\\Models\\Entities\\Club")->order($sort);
         } else {
-            return false;
+            // Closed clubs do not expose followers; keep the return type and
+            // let callers work with an empty selection instead of false.
+            $query = $query->where("1=0");
         }
 
         return $query->group("follower");
@@ -449,8 +504,12 @@ class Club extends RowModel
         ])->delete();
     }
 
-    public function canBeModifiedBy(User $user): bool
+    public function canBeModifiedBy(?User $user): bool
     {
+        if ($user === null) {
+            return false;
+        }
+
         $id = $user->getId();
         if ($this->getOwner()->getId() === $id) {
             return true;
@@ -486,9 +545,35 @@ class Club extends RowModel
         $this->save();
     }
 
-    public function canBeViewedBy(?User $user = null)
+    public function canBeViewedBy(?User $user = null, bool $blacklist_check = true, bool $allowModeration = true)
     {
-        return is_null($this->getBanReason());
+        if (!is_null($user)) {
+            if ($this->getOwner()->getId() === $user->getId()) {
+                return true;
+            }
+
+            if ($this->canBeModifiedBy($user)) {
+                return true;
+            }
+
+            if ($this->isBanned()) {
+                return false;
+            }
+
+            if ($this->isClosed() && $this->getSubscriptionStatus($user)) {
+                return true;
+            }
+
+            if (!$this->isClosed()) {
+                return true;
+            }
+        } else {
+            if ($this->isClosed()) {
+                return false;
+            } else {
+                return true;
+            }
+        }
     }
 
     public function getAlert(): ?string
@@ -496,9 +581,19 @@ class Club extends RowModel
         return $this->getRecord()->alert;
     }
 
+    public function getBlacklist(): Blacklist
+    {
+        return new Blacklist($this);
+    }
+
     public function getRealId(): int
     {
         return $this->getId() * -1;
+    }
+
+    public function isEveryoneCanUploadVideos(): bool
+    {
+        return (bool) $this->getRecord()->everyone_can_upload_videos;
     }
 
     public function isEveryoneCanUploadAudios(): bool
@@ -513,6 +608,15 @@ class Club extends RowModel
         }
 
         return $this->isEveryoneCanUploadAudios() || $this->canBeModifiedBy($user);
+    }
+
+    public function canUploadVideo(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        return $this->canBeModifiedBy($user);
     }
 
     public function canUploadDocs(?User $user): bool
@@ -531,17 +635,30 @@ class Club extends RowModel
 
     public function toVkApiStruct(?User $user = null, string $fields = ''): object
     {
+        $blacklist = new Blacklist($this);
+        $blacklist2 = $user ? new Blacklist($user) : null;
+
         $res = (object) [];
 
         $res->id          = $this->getId();
         $res->name        = $this->getName();
         $res->screen_name = $this->getShortCode() ?? "club" . $this->getId();
-        $res->is_closed   = 0;
+        $res->is_closed   = (int) $this->isClosed();
         $res->type        = $this->isEvent() ? 'event' : 'group';
         $res->is_member   = $user ? (int) $this->getSubscriptionStatus($user) : 0;
         $res->is_admin    = $user ? (int) $this->canBeModifiedBy($user) : 0;
         $res->deactivated = null;
         $res->can_access_closed = 1;
+        $res->is_me_blocked = $user ? (int) $blacklist->isBanned($user) : 0;
+        $res->is_messages_blocked = $user ? (int) $blacklist2->isBanned($this) : 0;
+        $res->can_message = $res->is_messages_blocked == 0 && $res->is_messages_blocked == 0;
+
+        if (defined("VKAPI_DECL_VER_MAJOR") && VKAPI_DECL_VER_MAJOR < 5) {
+            $res->gid          = $this->getId();
+            $res->photo        = $this->getAvatarUrl('miniscule');
+            $res->photo_medium = $this->getAvatarUrl('tiny');
+            $res->photo_big    = $this->getAvatarUrl('normal');
+        }
 
         if (!is_array($fields)) {
             $fields = explode(',', $fields);
@@ -554,13 +671,42 @@ class Club extends RowModel
                     $res->verified = (int) $this->isVerified();
                     break;
                 case 'site':
-                    $res->site = $this->getWebsite();
+                    $res->site = (string) ($this->getWebsite() ?? "");
+                    break;
+                case 'place':
+                    // Intentionally not setting place. The VK client calls
+                    // has("place") then getJSONObject("place"); setting null
+                    // makes has() return true but getJSONObject() crash.
+                    break;
+                case 'wiki_page':
+                    $res->wiki_page = "";
+                    break;
+                case 'status':
+                    $res->status = $this->getDescription() ?? "";
+                    break;
+                case 'city':
+                    $res->city = 0;
+                    break;
+                case 'country':
+                    $res->country = 1;
                     break;
                 case 'description':
                     $res->description = $this->getDescription() ?? '';
                     break;
                 case 'background':
                     $res->background = $this->getBackDropPictureURLs();
+                    break;
+                case 'photo_id':
+                    $av = $this->getAvatarPhoto();
+
+                    if ($av != null) {
+                        $res->photo_id = $av->getVirtualId();
+                        $res->photo_pid = $av->getPrettyIdWithKey();
+                    } else {
+                        $res->photo_id = null;
+                        $res->photo_pid = null;
+                    }
+
                     break;
                 case 'photo_50':
                     $res->photo_50 = $this->getAvatarUrl('miniscule', $avatar_photo);
@@ -583,6 +729,19 @@ class Club extends RowModel
                 case 'members_count':
                     $res->members_count = $this->getFollowersCount();
                     break;
+                case 'member_status':
+                    $st = 0;
+                    if (!$this->isClosed() && $this->getSubscriptionStatus($user)) {
+                        $st = 1;
+                    } elseif ($this->isClosed() && $this->isJoinRequestSent($user)) {
+                        $st = 4;
+                    } elseif ($this->isClosed() && !$this->isSubscriptionAccepted($user)) {
+                        $st = 1;
+                    } elseif ($this->isEvent() && $this->isJoinRequestSent($user)) {
+                        $st = 2;
+                    }
+                    $res->member_status = $st;
+                    break;
                 case 'real_id':
                     $res->real_id = $this->getRealId();
                     break;
@@ -596,8 +755,17 @@ class Club extends RowModel
                     ];
                     break;
                 case 'start_date':
-                    if ($this->isEvent()) {
-                        $res->start_date = $this->getStartDate()->timestamp();
+                    if ($this->isEvent() && $this->getStartDate()) {
+                        $res->start_date = (int) $this->getStartDate()->timestamp();
+                    } else {
+                        $res->start_date = 0;
+                    }
+                    break;
+                case 'finish_date':
+                    if ($this->isEvent() && $this->getFinishDate()) {
+                        $res->finish_date = (int) $this->getFinishDate()->timestamp();
+                    } else {
+                        $res->finish_date = 0;
                     }
                     break;
                 case "can_suggest":
@@ -643,6 +811,13 @@ class Club extends RowModel
             }
         }
 
+        if (defined("VKAPI_DECL_VER_MAJOR") && VKAPI_DECL_VER_MAJOR < 5) {
+            $res->gid = $this->getId();
+            $res->photo = $this->getAvatarUrl('miniscule', $avatar_photo);
+            $res->photo_medium = $this->getAvatarUrl('tiny', $avatar_photo);
+            $res->photo_big = $this->getAvatarUrl('normal', $avatar_photo);
+        }
+
         return $res;
     }
 
@@ -654,5 +829,14 @@ class Club extends RowModel
     public function getFinishDate(): ?DateTime
     {
         return !is_null($this->getRecord()->finish_date) ? new DateTime($this->getRecord()->finish_date) : null;
+    }
+
+    public function getPrivacyPermission(string $permission, ?User $user = null): bool
+    {
+        if ($this->isDeleted() || $this->isBanned()) {
+            return false;
+        }
+
+        return true;
     }
 }

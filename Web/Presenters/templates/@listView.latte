@@ -1,6 +1,8 @@
 {extends "@layout.latte"}
 
 {block wrap}
+{var $page = $page ?? 1}
+{var $count = $count ?? 0}
 <div class="wrap2">
     <div class="wrap1">
         <div class="page_wrap padding_top">
@@ -13,7 +15,7 @@
             {/ifset}
 
             {ifset before_content}
-                {include before_content, x => $dat}
+                {include before_content, x => $dat ?? null}
             {/ifset}
 
             {ifset specpage}
@@ -23,11 +25,11 @@
                     {var $data = is_array($iterator) ? $iterator : iterator_to_array($iterator)}
 
                     {ifset top}
-                        {include top, x => $dat}
+                        {include top, x => $dat ?? null}
                     {/ifset}
 
                     {if sizeof($data) > 0}
-                        <div class="scroll_node content" n:foreach="$data as $dat">
+                        <div class="scroll_node content" n:foreach="$data as $dat" n:attr="data-uniqueid => (is_object($dat) && method_exists($dat, 'getId') ? $dat->getId() : null)">
                             <table>
                                 <tbody n:attr="id => $table_body_id ?? NULL">
                                     <tr>
@@ -49,7 +51,7 @@
                                                 {include description, x => $dat}
                                             {/ifset}
                                         </td>
-                                        <td n:ifset="actions" valign="top" class="action_links list_view_item_actions">
+                                        <td n:ifset="actions" valign="top" class="action_links list_view_item_actions {ifset $show_mobile_list_actions}friend_list_actions{/ifset}">
                                             {include actions, x => $dat}
                                         </td>
                                     </tr>

@@ -8,6 +8,13 @@ use openvk\Web\Models\Repositories\{Posts, Comments};
 use MessagePack\MessagePack;
 use Chandler\Session\Session;
 
+/**
+ * Web UI internal RPC.
+ *
+ * Intentionally inherits the moderation context from OpenVKPresenter so
+ * lazy-loaded content keeps working on hidden pages for admins. The outward
+ * VK API disables it explicitly in VKAPIPresenter.
+ */
 final class InternalAPIPresenter extends OpenVKPresenter
 {
     private function fail(int $code, string $message): void
@@ -43,7 +50,7 @@ final class InternalAPIPresenter extends OpenVKPresenter
         }
         try {
             $input = (object) MessagePack::unpack(file_get_contents("php://input"));
-        } catch (\Exception $ex) {
+        } catch (\Throwable $ex) {
             $this->fail(-32700, "Parse error");
         }
 
@@ -78,7 +85,7 @@ final class InternalAPIPresenter extends OpenVKPresenter
             $handler->{$method}(...$params);
         } catch (\TypeError $te) {
             $this->fail(-32602, "Invalid params");
-        } catch (\Exception $ex) {
+        } catch (\Throwable $ex) {
             $this->fail(-32603, "Uncaught " . get_class($ex));
         }
     }

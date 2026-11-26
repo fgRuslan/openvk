@@ -7,12 +7,13 @@ namespace openvk\Web\Models\Entities;
 use Nette\Database\Table\ActiveRow;
 use openvk\Web\Util\DateTime;
 use openvk\Web\Models\RowModel;
+use openvk\Web\Models\Entities\Postable;
 use openvk\Web\Models\Repositories\Clubs;
 use openvk\Web\Models\Repositories\Users;
 use openvk\Web\Models\Repositories\Util\EntityStream;
 use Chandler\Database\DatabaseConnection;
 
-abstract class MediaCollection extends RowModel
+abstract class MediaCollection extends Postable
 {
     use Traits\TOwnable;
     protected $relTableName;
@@ -48,16 +49,6 @@ abstract class MediaCollection extends RowModel
         }
 
         return true;
-    }
-
-    public function getOwner(): RowModel
-    {
-        $oid = $this->getRecord()->owner;
-        if ($oid > 0) {
-            return (new Users())->get($oid);
-        } else {
-            return (new Clubs())->get($oid * -1);
-        }
     }
 
     public function getOwnerId(): int
@@ -96,11 +87,16 @@ abstract class MediaCollection extends RowModel
 
     abstract public function getCoverURL(): ?string;
 
-    public function fetchClassic(int $offset = 0, ?int $limit = null): \Traversable
+    public function fetchClassic(int $offset = 0, ?int $limit = null, bool $rev = false): \Traversable
     {
         $related = $this->getRecord()->related("$this->relTableName.collection")
-            ->limit($limit ?? OPENVK_DEFAULT_PER_PAGE, $offset)
-            ->order("media ASC");
+            ->limit($limit ?? OPENVK_DEFAULT_PER_PAGE, $offset);
+
+        if ($rev == true) {
+            $related = $related->order("media DESC");
+        } else {
+            $related = $related->order("media ASC");
+        }
 
         foreach ($related as $rel) {
             $media = $rel->ref($this->entityTableName, "media");
@@ -112,12 +108,12 @@ abstract class MediaCollection extends RowModel
         }
     }
 
-    public function fetch(int $page = 1, ?int $perPage = null): \Traversable
+    public function fetch(int $page = 1, ?int $perPage = null, bool $rev = false): \Traversable
     {
         $page      = max(1, $page);
         $perPage ??= OPENVK_DEFAULT_PER_PAGE;
 
-        return $this->fetchClassic($perPage * ($page - 1), $perPage);
+        return $this->fetchClassic($perPage * ($page - 1), $perPage, $rev);
     }
 
     public function size(): int

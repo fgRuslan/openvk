@@ -31,6 +31,10 @@ final class TopicsPresenter extends OpenVKPresenter
             $this->notFound();
         }
 
+        if (!$club->canBeViewedBy($this->user->identity)) {
+            $this->flashFail("err", tr("forbidden"), tr("forbidden_comment_group"));
+        }
+
         $this->template->club = $club;
         $page = (int) ($this->queryParam("p") ?? 1);
 
@@ -58,12 +62,18 @@ final class TopicsPresenter extends OpenVKPresenter
     {
         $this->assertUserLoggedIn();
 
+        $club = $this->clubs->get($clubId);
+        if (!$club->canBeViewedBy($this->user->identity)) {
+            $this->flashFail("err", tr("forbidden"), tr("forbidden_comment_group"));
+        }
+
         $topic = $this->topics->getTopicById($clubId, $topicId);
         if (!$topic) {
             $this->notFound();
         }
 
         $this->template->topic    = $topic;
+        $this->template->chat     = $topic->getChat($this->user->identity);
         $this->template->club     = $topic->getClub();
         $this->template->count    = $topic->getCommentsCount();
         $this->template->page     = (int) ($this->queryParam("p") ?? 1);
@@ -77,6 +87,10 @@ final class TopicsPresenter extends OpenVKPresenter
         $club = $this->clubs->get($clubId);
         if (!$club) {
             $this->notFound();
+        }
+
+        if (!$club->canBeViewedBy($this->user->identity)) {
+            $this->flashFail("err", tr("forbidden"), tr("forbidden_comment_group"));
         }
 
         if (!$club->isEveryoneCanCreateTopics() && !$club->canBeModifiedBy($this->user->identity)) {
@@ -173,7 +187,7 @@ final class TopicsPresenter extends OpenVKPresenter
 
         if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $this->willExecuteWriteAction();
-            $title = $this->postParam("title");
+            $title = $this->postParam("title") ?? "-";
 
             if (!$title) {
                 $this->flashFail("err", tr("failed_to_change_topic"), tr("no_title_specified"));

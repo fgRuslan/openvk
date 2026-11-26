@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace openvk\VKAPI\Handlers;
 
+use openvk\Web\Models\Repositories\Comments as CommentsRepo;
 use Chandler\Database\DatabaseConnection;
 use openvk\Web\Models\Repositories\Posts as PostsRepo;
 use openvk\Web\Models\Repositories\Photos as PhotosRepo;
@@ -11,6 +12,8 @@ use openvk\Web\Models\Repositories\Videos as VideosRepo;
 use openvk\Web\Models\Repositories\Users as UsersRepo;
 use openvk\Web\Models\Repositories\Clubs as ClubsRepo;
 use openvk\Web\Models\Entities\User;
+use openvk\Web\Models\Search\Feed;
+use openvk\Web\Models\Search\CustomFeeds;
 use openvk\VKAPI\Handlers\Wall;
 
 final class Newsfeed extends VKAPIRequestHandler
@@ -25,7 +28,7 @@ final class Newsfeed extends VKAPIRequestHandler
         return [PHP_INT_MAX, PHP_INT_MAX];
     }
 
-    public function get(string $fields = "", string $start_from = "", int $start_time = 0, int $end_time = 0, int $offset = 0, int $count = 30, int $extended = 1, int $forGodSakePleaseDoNotReportAboutMyOnlineActivity = 0, int $with_alien_wall_posts = 0, string $filters = 'post')
+    public function get(string $fields = "", string $start_from = "", int $start_time = 0, int $end_time = 0, int $offset = 0, int $count = 30, int $extended = 1, int $forGodSakePleaseDoNotReportAboutMyOnlineActivity = 0, int $with_alien_wall_posts = 0, string $filters = 'post', int $return_banned = 0, int $return_nsfw = 0, ?int $list_id = null)
     {
         $this->requireUser();
 
@@ -38,15 +41,16 @@ final class Newsfeed extends VKAPIRequestHandler
 
         [$cursorTime, $cursorId] = $this->parseCursor($start_from);
 
-        $id    = $this->getUser()->getId();
-        $subs  = DatabaseConnection::i()
-                    ->getContext()
-                    ->table("subscriptions")
-                    ->where("follower", $id);
-        $ids   = array_map(function ($rel) {
-            return $rel->target * ($rel->model === "openvk\Web\Models\Entities\User" ? 1 : -1);
-        }, iterator_to_array($subs));
-        $ids[] = $this->getUser()->getId();
+        $feed = new Feed($this->getUser(), false, null);
+        $list = null;
+
+        if ($list_id) {
+            $list = CustomFeeds::getById($list_id);
+
+            if (!$list || $list->isDeleted() || !$list->isCustomFeed() || !$list->canBeViewedBy($this->getUser())) {
+                $this->fail(15, "Access denied");
+            }
+        }
 
         $filters   = array_unique(explode(',', $filters));
         $fetchCap  = $offset + $count;
@@ -57,22 +61,11 @@ final class Newsfeed extends VKAPIRequestHandler
         $candidates = [];
 
         if (in_array('post', $filters)) {
-            $posts = DatabaseConnection::i()
-                    ->getContext()
-                    ->table("posts")
-                    ->select("id, created")
-                    ->where("wall IN (?)", $ids)
-                    ->where("deleted", 0)
-                    ->where("suggested", 0)
-                    ->where("archived", 0)
+            $posts = $feed->fetchFeed($return_banned != 0, $with_alien_wall_posts != 0, $return_nsfw === 0, "post", null, $list);
+            $posts = $posts
                     ->where("created < ? OR (created = ? AND id < ?)", $cursorTime, $cursorTime, $cursorId)
                     ->where("? <= created", $startTime)
-                    ->where("? >= created", $endTime)
-                    ->order("created DESC, id DESC");
-
-            if ($with_alien_wall_posts == 0) {
-                $posts->where("(`posts`.`wall` < 0 AND (`posts`.`flags` & 128) > 0) OR (`posts`.`wall` > 0 AND `posts`.`wall` = `posts`.`owner`)");
-            }
+                    ->where("? >= created", $endTime);
 
             foreach ($posts->limit($fetchCap) as $post) {
                 $candidates[] = ['type' => 'post', 'id' => $post->id, 'created' => $post->created];
@@ -83,19 +76,12 @@ final class Newsfeed extends VKAPIRequestHandler
             # deeper cap: grouping below can collapse many rows into one item
             $photoFetchCap = min(500, $fetchCap * 5);
 
-            $photos = DatabaseConnection::i()
-                    ->getContext()
-                    ->table("photos")
-                    ->select("id, created, owner")
-                    ->where("owner IN (?)", $ids)
-                    ->where("deleted", 0)
-                    ->where("system", 0)
-                    ->where("private", 0)
+            $photos = $feed->fetchFeed($return_banned != 0, $with_alien_wall_posts != 0, $return_nsfw === 0, "photo", null, $list);
+            $photos = $photos
                     ->where("created < ? OR (created = ? AND id < ?)", $cursorTime, $cursorTime, $cursorId)
                     ->where("? <= created", $startTime)
                     ->where("? >= created", $endTime)
-                    ->where("EXISTS (SELECT 1 FROM `album_relations` `ar` INNER JOIN `albums` `al` ON `al`.`id` = `ar`.`collection` WHERE `ar`.`media` = `photos`.`id` AND `al`.`special_type` = 0)")
-                    ->order("created DESC, id DESC");
+                    ->where("EXISTS (SELECT 1 FROM `album_relations` `ar` INNER JOIN `albums` `al` ON `al`.`id` = `ar`.`collection` WHERE `ar`.`media` = `photos`.`id` AND `al`.`special_type` = 0)");
 
             # grouped by (source, UTC day): flat items don't render in real VK
             # clients (Kate Mobile confirmed) — they require photos:{count,items}.
@@ -133,16 +119,11 @@ final class Newsfeed extends VKAPIRequestHandler
         }
 
         if (in_array('video', $filters)) {
-            $videos = DatabaseConnection::i()
-                    ->getContext()
-                    ->table("videos")
-                    ->select("id, created, owner")
-                    ->where("owner IN (?)", $ids)
-                    ->where("deleted", 0)
+            $videos = $feed->fetchFeed($return_banned != 0, $with_alien_wall_posts != 0, $return_nsfw === 0, "video", null, $list);
+            $videos = $videos
                     ->where("created < ? OR (created = ? AND id < ?)", $cursorTime, $cursorTime, $cursorId)
                     ->where("? <= created", $startTime)
-                    ->where("? >= created", $endTime)
-                    ->order("created DESC, id DESC");
+                    ->where("? >= created", $endTime);
 
             foreach ($videos->limit($fetchCap) as $video) {
                 $candidates[] = ['type' => 'video', 'id' => $video->id, 'created' => $video->created, 'owner' => (int) $video->owner];
@@ -229,7 +210,7 @@ final class Newsfeed extends VKAPIRequestHandler
 
             $memberStructs = [];
             foreach (array_slice($visibleMembers, 0, 5) as $photo) {
-                $memberStructs[] = $photo->toVkApiStruct(true, (bool) $extended);
+                $memberStructs[] = $photo->toVkApiStruct($this->getUser(), true, (bool) $extended);
             }
 
             $struct = (object) [
@@ -321,54 +302,75 @@ final class Newsfeed extends VKAPIRequestHandler
             $result['next_from'] = $next_from;
         }
 
-        return $result;
-    }
+        # Legacy field mapping for API < 5.0 (VK 3.x clients)
+        if (VKAPI_DECL_VER_MAJOR < 5) {
+            $result['new_from']   = (string) ($next_from ?? $start_from ?? "1/" . time() . "_1");
+            $result['new_offset'] = (int) ($offset + count($final_items));
+            $result['next_from']  = $result['new_from'];
 
-    public function getGlobal(string $fields = "", string $start_from = "", int $start_time = 0, int $end_time = 0, int $offset = 0, int $count = 30, int $extended = 1, int $rss = 0, int $return_banned = 0, int $with_alien_wall_posts = 0)
-    {
-        $this->requireUser();
+            foreach ($result['items'] as &$item) {
+                if (is_object($item)) {
+                    if (isset($item->id)) {
+                        $item->post_id = $item->id;
+                    }
+                    if (isset($item->owner_id)) {
+                        $item->source_id = $item->owner_id;
+                    }
+                }
+            }
+            unset($item);
 
-        [$cursorTime, $cursorId] = $this->parseCursor($start_from);
+            if (isset($result['profiles'])) {
+                foreach ($result['profiles'] as &$p) {
+                    if (is_object($p)) {
+                        $p->uid = $p->id;
+                        $p->photo = $p->photo_50 ?? "";
+                        $p->photo_medium_rec = $p->photo_100 ?? $p->photo_50 ?? "";
+                    }
+                }
+                unset($p);
+            }
 
-        $queryBase = "FROM `posts` LEFT JOIN `groups` ON GREATEST(`posts`.`wall`, 0) = 0 AND `groups`.`id` = ABS(`posts`.`wall`) LEFT JOIN `profiles` ON LEAST(`posts`.`wall`, 0) = 0 AND `profiles`.`id` = ABS(`posts`.`wall`)";
-        $queryBase .= " WHERE (`groups`.`hide_from_global_feed` = 0 OR `groups`.`name` IS NULL) AND (`profiles`.`profile_type` = 0 OR `profiles`.`first_name` IS NULL) AND `posts`.`deleted` = 0 AND `posts`.`suggested` = 0 AND `posts`.`archived` = 0";
-
-        if ($with_alien_wall_posts == 0) {
-            $queryBase .= " AND ((`posts`.`wall` < 0 AND (`posts`.`flags` & 128) > 0) OR (`posts`.`wall` > 0 AND `posts`.`wall` = `posts`.`owner`))";
-        }
-
-        if ($this->getUser()->getNsfwTolerance() === User::NSFW_INTOLERANT) {
-            $queryBase .= " AND `nsfw` = 0";
-        }
-
-        if ($return_banned == 0) {
-            $ignored_sources_ids = $this->getUser()->getIgnoredSources(0, OPENVK_ROOT_CONF['openvk']['preferences']['newsfeed']['ignoredSourcesLimit'] ?? 50, true);
-
-            if (sizeof($ignored_sources_ids) > 0) {
-                $imploded_ids = implode("', '", $ignored_sources_ids);
-                $queryBase .= " AND `posts`.`wall` NOT IN ('$imploded_ids')";
+            if (isset($result['groups'])) {
+                foreach ($result['groups'] as &$g) {
+                    if (is_object($g)) {
+                        $g->gid = $g->id;
+                        $g->photo = $g->photo_50 ?? "";
+                        $g->photo_medium = $g->photo_100 ?? $g->photo_50 ?? "";
+                        $g->is_admin ??= 0;
+                    }
+                }
+                unset($g);
             }
         }
 
-        $start_time = empty($start_time) ? 0 : $start_time;
-        $end_time = empty($end_time) ? PHP_INT_MAX : $end_time;
+        return $result;
+    }
 
-        $cursorFilter = " AND (`posts`.`created` < {$cursorTime} OR (`posts`.`created` = {$cursorTime} AND `posts`.`id` < {$cursorId}))";
+    public function getGlobal(string $fields = "", string $start_from = "", int $start_time = 0, int $end_time = 0, int $offset = 0, int $count = 30, int $extended = 1, int $rss = 0, int $return_banned = 0, int $with_alien_wall_posts = 0, int $return_nsfw = 0)
+    {
+        $this->requireUser();
 
-        $posts = DatabaseConnection::i()->getConnection()->query(
-            "SELECT `posts`.`id`, `posts`.`created` " . $queryBase .
-            $cursorFilter .
-            " AND " . $start_time . " <= `posts`.`created` AND `posts`.`created` <= " . $end_time .
-            " ORDER BY `created` DESC, `id` DESC LIMIT " . $count . " OFFSET " . $offset
-        );
+        $cursor = $this->parseCursor($start_from);
+
+        $cursor[] = empty($start_time) ? 0 : (int) $start_time;
+        $cursor[] = empty($end_time) ? PHP_INT_MAX : (int) $end_time;
+        $cursor[] = $offset;
+        $cursor[] = $count;
+
+        $feed = new Feed($this->getUser(), true, null);
+        $posts = $feed->fetchFeed($return_banned != 0, $with_alien_wall_posts != 0, $return_nsfw === 0, "post", $cursor);
 
         $rposts = [];
         $lastPost = null;
+
         if ($rss == 1) {
+            $feed = new \Bhaktaraz\RSSGenerator\Feed();
             $channel = new \Bhaktaraz\RSSGenerator\Channel();
             $channel->title("Global Feed — " . OPENVK_ROOT_CONF['openvk']['appearance']['name'])
             ->description('OVK Global feed')
-            ->url(ovk_scheme(true) . $_SERVER["HTTP_HOST"] . "/feed/all");
+            ->url(ovk_scheme(true) . $_SERVER["HTTP_HOST"] . "/feed/all")
+            ->appendTo($feed);
 
             foreach ($posts as $item) {
                 $post   = (new PostsRepo())->get($item->id);
@@ -380,11 +382,13 @@ final class Newsfeed extends VKAPIRequestHandler
                 $output->appendTo($channel);
             }
 
-            return $channel;
+            header('Content-Type: application/rss+xml; charset=utf-8');
+
+            exit((string) $feed);
         }
 
         foreach ($posts as $post) {
-            $rposts[] = (new PostsRepo())->get($post->id)->getPrettyId();
+            $rposts[] = $post->wall . "_" . $post->virtual_id;
             $lastPost = $post;
         }
 
@@ -444,20 +448,52 @@ final class Newsfeed extends VKAPIRequestHandler
 
         if (empty($rposts)) {
             return (object) [
-                "count" => 0,
-                "items" => [],
+                "count"      => 0,
+                "items"      => [],
+                "profiles"   => [],
+                "groups"     => [],
+                "new_from"   => "0",
+                "new_offset" => 0,
             ];
         }
 
         $response = (new Wall())->getById(implode(',', $rposts), $extended, $fields, $this->getUser());
 
-        if ($lastPost) {
+        if ($lastPost && count($rposts) >= $count) {
             $response->next_from = "{$lastPost->created}_{$lastPost->id}";
         }
+
+        $response->new_from   = (string) ($response->next_from ?? "0");
+        $response->new_offset = (int) count($response->items ?? []);
 
         foreach ($response->items as $post) {
             $post->type = "post";
             $post->source_id = $post->owner_id;
+        }
+
+        if (defined("VKAPI_DECL_VER_MAJOR") && VKAPI_DECL_VER_MAJOR < 5) {
+            if (isset($response->profiles)) {
+                foreach ($response->profiles as &$p) {
+                    if (is_object($p)) {
+                        $p->uid = $p->id;
+                        $p->photo = $p->photo_50 ?? "";
+                        $p->photo_medium_rec = $p->photo_100 ?? $p->photo_50 ?? "";
+                    }
+                }
+                unset($p);
+            }
+
+            if (isset($response->groups)) {
+                foreach ($response->groups as &$g) {
+                    if (is_object($g)) {
+                        $g->gid = $g->id;
+                        $g->photo = $g->photo_50 ?? "";
+                        $g->photo_medium = $g->photo_100 ?? $g->photo_50 ?? "";
+                        $g->is_admin ??= 0;
+                    }
+                }
+                unset($g);
+            }
         }
 
         return $response;
@@ -623,5 +659,464 @@ final class Newsfeed extends VKAPIRequestHandler
         }
 
         return 1;
+    }
+
+    public function getComments(
+        int $count = 30,
+        string $filters = "post",
+        string $reposts = "",
+        int $start_time = 0,
+        int $end_time = 0,
+        int $last_comments = 1,
+        int $last_comments_count = 1,
+        string $start_from = "",
+        string $fields = "",
+        int $offset = 0
+    ): object {
+        $this->requireUser();
+
+        if ($start_from === "0") {
+            return (object) [
+                "items"     => [],
+                "profiles"  => [],
+                "groups"    => [],
+                "new_from"  => "0",
+                "next_from" => "0",
+            ];
+        }
+
+        $count  = max(1, min(100, $count));
+        $offset = max(0, min(1000, $offset));
+
+        if ($start_from !== "" && $offset === 0) {
+            if (is_numeric($start_from)) {
+                $offset = max(0, (int) $start_from);
+            } elseif (strpos($start_from, '_') !== false) {
+                $parts = explode('_', $start_from);
+                if (is_numeric($parts[0])) {
+                    $offset = max(0, (int) $parts[0]);
+                }
+            } elseif (strpos($start_from, '/') !== false) {
+                $parts = explode('/', $start_from);
+                $lastPart = end($parts);
+                if (is_numeric($lastPart)) {
+                    $offset = max(0, (int) $lastPart);
+                }
+            }
+        }
+        $offset = max(0, min(1000, $offset));
+
+        $userId = $this->getUser()->getId();
+
+        $subs = DatabaseConnection::i()
+            ->getContext()
+            ->table("subscriptions")
+            ->where("follower", $userId);
+        $subscribedWalls = array_map(function ($rel) {
+            return $rel->target * ($rel->model === "openvk\Web\Models\Entities\User" ? 1 : -1);
+        }, iterator_to_array($subs, false));
+        $subscribedWalls[] = $userId;
+
+        $myComments = DatabaseConnection::i()
+            ->getContext()
+            ->table("comments")
+            ->select("target")
+            ->where("model", "openvk\\Web\\Models\\Entities\\Post")
+            ->where("owner", $userId)
+            ->where("deleted", 0);
+        $userCommentedTargets = [];
+        foreach ($myComments as $mc) {
+            $userCommentedTargets[] = (int) $mc->target;
+        }
+
+        $commentsQuery = DatabaseConnection::i()
+            ->getContext()
+            ->table("comments")
+            ->select("target, created, owner")
+            ->where("model", "openvk\\Web\\Models\\Entities\\Post")
+            ->where("deleted", 0);
+
+        if ($start_time > 0) {
+            $commentsQuery->where("created >= ?", $start_time);
+        }
+        if ($end_time > 0) {
+            $commentsQuery->where("created <= ?", $end_time);
+        }
+
+        $commentsQuery->order("id DESC")->limit(max(300, ($offset + $count) * 10));
+
+        $allPostCandidates = [];
+        foreach ($commentsQuery as $row) {
+            $target = (int) $row->target;
+            if (!isset($allPostCandidates[$target])) {
+                $allPostCandidates[$target] = (int) $row->created;
+            }
+        }
+
+        if (empty($allPostCandidates)) {
+            return (object) [
+                "items"     => [],
+                "profiles"  => [],
+                "groups"    => [],
+                "new_from"  => "0",
+                "next_from" => "0",
+            ];
+        }
+
+        $targetIds = array_keys($allPostCandidates);
+
+        $postsQuery = DatabaseConnection::i()
+            ->getContext()
+            ->table("posts")
+            ->where("id", $targetIds)
+            ->where("deleted", 0)
+            ->where("suggested", 0)
+            ->where("archived", 0);
+
+        if (!empty($userCommentedTargets)) {
+            $postsQuery->where("wall IN (?) OR owner = ? OR id IN (?)", $subscribedWalls, $userId, $userCommentedTargets);
+        } else {
+            $postsQuery->where("wall IN (?) OR owner = ?", $subscribedWalls, $userId);
+        }
+
+        $postRows = [];
+        foreach ($postsQuery as $post) {
+            $postRows[] = [
+                "id"   => (int) $post->id,
+                "time" => $allPostCandidates[(int) $post->id] ?? (int) $post->created,
+            ];
+        }
+
+        usort($postRows, fn($a, $b) => $b["time"] <=> $a["time"]);
+
+        $pagedPostRows = array_slice($postRows, $offset, $count);
+        $hasMore       = sizeof($postRows) > ($offset + count($pagedPostRows));
+
+        $final_items    = [];
+        $final_profiles = [];
+        $final_groups   = [];
+        $neededUserIds  = [];
+        $neededGroupIds = [];
+
+        $wallHandler  = new Wall();
+        $commentsRepo = new CommentsRepo();
+        $postsRepo    = new PostsRepo();
+
+        foreach ($pagedPostRows as $row) {
+            $post = $postsRepo->get($row["id"]);
+            if (!$post || !$post->canBeViewedBy($this->getUser())) {
+                continue;
+            }
+
+            $wallResp = $wallHandler->getById($post->getPrettyId(), 1, $fields, $this->getUser());
+            $items = is_object($wallResp) && isset($wallResp->items) ? $wallResp->items : (is_array($wallResp) ? $wallResp : []);
+            if (empty($items)) {
+                continue;
+            }
+
+            $item = $items[0];
+            $item->type      = "post";
+            $item->source_id = (int) $item->owner_id;
+            $item->post_id   = (int) $item->id;
+
+            $rawLastComments = $commentsRepo->getLastCommentsByTarget($post, max(1, $last_comments_count));
+            $commentsList    = [];
+            foreach ($rawLastComments as $comment) {
+                $cOwner   = $comment->getOwner();
+                $cOwnerId = $cOwner->getId();
+                if ($cOwner instanceof \openvk\Web\Models\Entities\Club) {
+                    $cOwnerId = -$cOwnerId;
+                    $neededGroupIds[abs($cOwnerId)] = true;
+                } else {
+                    $neededUserIds[$cOwnerId] = true;
+                }
+
+                $commentsList[] = (object) [
+                    "id"   => $comment->getId(),
+                    "uid"  => $cOwnerId,
+                    "text" => $comment->getText(false),
+                    "date" => $comment->getPublicationTime()->timestamp(),
+                ];
+            }
+
+            $canPost = 1;
+
+            try {
+                $canPost = (int) $post->canBeCommentedBy($this->getUser());
+            } catch (\Throwable $e) {
+                bdump($e);
+            }
+
+            $commentsCount = $commentsRepo->getCommentsCountByTarget($post);
+            $item->comments = (object) [
+                "count"    => $commentsCount,
+                "can_post" => $canPost,
+                "list"     => $commentsList,
+            ];
+
+            if (!isset($item->likes) || !is_object($item->likes)) {
+                $item->likes = (object) [
+                    "count"       => $post->getLikesCount(),
+                    "user_likes"  => (int) $post->hasLikeFrom($this->getUser()),
+                    "can_publish" => 1,
+                ];
+            } else {
+                $item->likes->user_likes ??= (int) $post->hasLikeFrom($this->getUser());
+                $item->likes->can_publish ??= 1;
+            }
+
+            $final_items[] = $item;
+
+            if ($item->from_id > 0) {
+                $neededUserIds[$item->from_id] = true;
+            } elseif ($item->from_id < 0) {
+                $neededGroupIds[abs($item->from_id)] = true;
+            }
+
+            if ($item->source_id > 0) {
+                $neededUserIds[$item->source_id] = true;
+            } elseif ($item->source_id < 0) {
+                $neededGroupIds[abs($item->source_id)] = true;
+            }
+
+            if (is_object($wallResp)) {
+                foreach ($wallResp->profiles ?? [] as $prof) {
+                    $pid = $prof->id ?? $prof->uid ?? null;
+                    if ($pid) {
+                        $final_profiles[$pid] = $prof;
+                    }
+                }
+                foreach ($wallResp->groups ?? [] as $grp) {
+                    $gid = $grp->id ?? $grp->gid ?? null;
+                    if ($gid) {
+                        $final_groups[$gid] = $grp;
+                    }
+                }
+            }
+        }
+
+        $usersRepo = new UsersRepo();
+        foreach (array_keys($neededUserIds) as $uId) {
+            if (isset($final_profiles[$uId])) {
+                continue;
+            }
+            $u = $usersRepo->get($uId);
+            if ($u && !$u->isDeleted()) {
+                $final_profiles[$uId] = (object) [
+                    "id"               => $u->getId(),
+                    "uid"              => $u->getId(),
+                    "first_name"       => $u->getFirstName(),
+                    "last_name"        => $u->getLastName(),
+                    "sex"              => $u->isFemale() ? 1 : ($u->isNeutral() ? 0 : 2),
+                    "photo"            => $u->getAvatarURL(),
+                    "photo_rec"        => $u->getAvatarURL(),
+                    "photo_50"         => $u->getAvatarURL(),
+                    "photo_100"        => $u->getAvatarURL("tiny"),
+                    "photo_medium_rec" => $u->getAvatarURL("tiny"),
+                    "screen_name"      => $u->getShortCode(),
+                    "online"           => (int) $u->isOnline(),
+                ];
+            }
+        }
+
+        $clubsRepo = new ClubsRepo();
+        foreach (array_keys($neededGroupIds) as $gId) {
+            if (isset($final_groups[$gId])) {
+                continue;
+            }
+            $g = $clubsRepo->get($gId);
+            if ($g) {
+                $final_groups[$gId] = (object) [
+                    "id"           => $g->getId(),
+                    "gid"          => $g->getId(),
+                    "name"         => $g->getName(),
+                    "photo"        => $g->getAvatarURL(),
+                    "photo_50"     => $g->getAvatarURL(),
+                    "photo_medium" => $g->getAvatarURL("tiny"),
+                    "photo_100"    => $g->getAvatarURL("tiny"),
+                    "is_admin"     => (int) $g->canBeModifiedBy($this->getUser()),
+                ];
+            }
+        }
+
+        foreach ($final_profiles as &$p) {
+            $p->uid ??= $p->id;
+            $p->photo ??= $p->photo_50 ?? "";
+            $p->photo_medium_rec ??= $p->photo_100 ?? $p->photo_50 ?? $p->photo ?? "";
+        }
+
+        foreach ($final_groups as &$g) {
+            $g->gid ??= $g->id;
+            $g->photo ??= $g->photo_50 ?? "";
+            $g->photo_medium ??= $g->photo_100 ?? $g->photo_50 ?? $g->photo ?? "";
+            $g->is_admin ??= 0;
+        }
+
+        $result = [
+            "items"    => $final_items,
+            "profiles" => array_values($final_profiles),
+            "groups"   => array_values($final_groups),
+        ];
+
+        if ($hasMore && !empty($pagedPostRows) && !empty($final_items)) {
+            $nextFrom = (string) ($offset + count($pagedPostRows));
+            $result["next_from"] = $nextFrom;
+            $result["new_from"]  = $nextFrom;
+        } else {
+            $result["new_from"]  = "0";
+            $result["next_from"] = "0";
+        }
+
+        return (object) $result;
+    }
+
+    public function saveList(?string $title = null, ?int $list_id = null, ?int $no_reposts = null, ?string $source_ids = null)
+    {
+        return 1;
+
+        $this->requireUser();
+        $this->willExecuteWriteAction();
+
+        $list = null;
+        $changes = 0;
+
+        if ($list_id != null) {
+            $list = CustomFeeds::getById($list_id);
+        } else {
+            $list = CustomFeeds::addNew();
+            $list->setOwner($this->getUser()->getRealId());
+
+            $changes = 1;
+        }
+
+        if (!$list || $list->isDeleted() || !$list->canBeEditedBy($this->getUser())) {
+            $this->fail(15, "Access denied");
+        }
+        if (!$list->isCustomFeed()) {
+            $this->fail(15, "Access denied");
+        }
+
+        if ($title && iconv_strlen($title) > 0) {
+            $list->setTitle($title);
+            $changes += 1;
+        }
+
+        if ($changes > 0) {
+            $list->save();
+        }
+
+        if ($source_ids) {
+            try {
+                $list->clear();
+                $entities = get_entities(explode(",", $source_ids));
+
+                foreach ($entities as $item) {
+                    $list->addItem($item);
+                }
+            } catch (\Throwable $e) {
+                $this->fail(10, "Invalid source_ids.");
+            }
+        }
+
+        if (!$list_id && !$list->isImported($this->getUser())) {
+            $list->toggleImport($this->getUser(), true);
+        }
+
+        return $list->getId();
+    }
+
+    public function deleteList(int $list_id)
+    {
+        return 1;
+
+        $this->requireUser();
+        $this->willExecuteWriteAction();
+
+        $list = CustomFeeds::getById($list_id);
+
+        if (!$list || $list->isDeleted() || !$list->canBeEditedBy($this->getUser())) {
+            $this->fail(15, "Access denied");
+        }
+
+        if (!$list->isCustomFeed()) {
+            $this->fail(15, "Access denied");
+        }
+
+        $list->isolate();
+        $list->delete();
+
+        return 1;
+    }
+
+    public function toggleListSubscription(int $list_id, ?int $group_id = null, int $add = 1)
+    {
+        return 1;
+
+        $this->requireUser();
+        $this->willExecuteWriteAction();
+
+        $list = CustomFeeds::getById($list_id);
+        $isAdded = $list->isImported($this->getUser());
+
+        if (!$list || $list->isDeleted() || !$list->canBeViewedBy($this->getUser())) {
+            $this->fail(15, "Access denied");
+        }
+
+        if (!$list->isCustomFeed()) {
+            $this->fail(15, "Access denied");
+        }
+
+        if ($add === 1 && !$isAdded) {
+            $list->toggleImport($this->getUser(), true);
+        }
+
+        if ($add === 0 && $isAdded) {
+            $list->toggleImport($this->getUser(), false);
+        }
+
+        return 1;
+    }
+
+    public function getLists(int $extended = 0): object
+    {
+        $payload = (object) [
+            "count" => 0,
+            "items" => [],
+        ];
+        return $payload;
+
+        $lists = iterator_to_array(CustomFeeds::get($this->getUser()));
+        $payload->count = sizeof($lists);
+
+        foreach ($lists as $item) {
+            $payload->items[] = $item->toVkApiStructOfFeed($this->getUser());
+        }
+
+        if ($extended === 1) {
+            $ownerIds = [];
+            $payload->profiles = [];
+            $payload->groups = [];
+
+            foreach ($payload->items as $item) {
+                $source_ids = $item->source_ids;
+
+                foreach ($source_ids as $item2) {
+                    $ownerIds[] = $item2;
+                }
+            }
+
+            $ownerIds = array_unique($ownerIds);
+            $owners = get_entities($ownerIds);
+
+            foreach ($owners as $item) {
+                if ($item->getRealId() > 0) {
+                    $payload->profiles[] = $item->toVkApiStruct($this->getUser());
+                } else {
+                    $payload->groups[] = $item->toVkApiStruct($this->getUser());
+                }
+            }
+        }
+
+        return $payload;
     }
 }

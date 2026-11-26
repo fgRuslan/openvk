@@ -28,7 +28,19 @@ abstract class Postable extends Attachable
     *
     * @var string
     */
+    public $shortName = "undefined";
     protected $upperNodeReferenceColumnName = "owner";
+    protected $containsContextColumns = false;
+    protected $hasVirtualIdColumns = true;
+    /**
+     * Indicates whether access to this entity was authorized via a valid access key.
+     * When true, canBeViewedBy() allows viewing even if the owner's profile is private.
+     */
+    protected bool $accessKeyProvided = false;
+
+    public const COMMENTABLE_EVERYBODY = 0;
+    public const COMMENTABLE_FRIENDS = 1;
+    public const COMMENTABLE_ONLY_ME = 2;
 
     private function getTable(): Selection
     {
@@ -38,11 +50,19 @@ abstract class Postable extends Attachable
     public function getOwner(bool $real = false): RowModel
     {
         $oid = (int) $this->getRecord()->owner;
+
+        if (!$real && $this->hasContext()) {
+            $oid = (int) $this->getContextId();
+        }
+
         if (!$real && $this->isAnonymous()) {
             $oid = (int) OPENVK_ROOT_CONF["openvk"]["preferences"]["wall"]["anonymousPosting"]["account"];
         }
 
-        $oid = abs($oid);
+        if ($real) {
+            $oid = abs($oid);
+        }
+
         if ($oid > 0) {
             return (new Users())->get($oid);
         } else {
@@ -50,14 +70,73 @@ abstract class Postable extends Attachable
         }
     }
 
+    public function getInteractionOwner(): ?User
+    {
+        $owner = $this->getOwner();
+
+        return $owner instanceof User ? $owner : null;
+    }
+
+    public function getSecondOwner(): RowModel
+    {
+        if (!$this->hasContext()) {
+            return null;
+        }
+
+        if ($this->getRecord()->context_admin == 0) {
+            return null;
+        }
+
+        $oid = (int) $this->getContextId();
+
+        return (new Clubs())->get($oid * -1);
+    }
+
+    public function isUnderContextAndFromAdmin()
+    {
+        return $this->getRecord()->context_admin == 1;
+    }
+
     public function getVirtualId(): int
     {
+        if ($this->hasVirtualIdColumns === false) {
+            return $this->getId();
+        }
+
         return $this->getRecord()->virtual_id;
+    }
+
+    public function getContextVirtualId(): int
+    {
+        return $this->getRecord()->context_vid;
+    }
+
+    public function getCompromiseVirtualId(): int
+    {
+        if ($this->hasContext()) {
+            return $this->getContextVirtualId();
+        } else {
+            return $this->getVirtualId();
+        }
     }
 
     public function getPrettyId(): string
     {
+        $real = false;
+        if (!$real && $this->hasContext()) {
+            return $this->getContextId() . "_" . $this->getContextVirtualId();
+        }
+
         return $this->getRecord()->owner . "_" . $this->getVirtualId();
+    }
+
+    public function getPrettyIdWithKey(): string
+    {
+        if ($this->getAccessKey() != null) {
+            return $this->getPrettyId() . "_" . $this->getAccessKey();
+        }
+
+        return $this->getPrettyId();
     }
 
     public function getPublicationTime(): DateTime
@@ -115,7 +194,7 @@ abstract class Postable extends Attachable
 
         foreach ($sel as $like) {
             $user = (new Users())->get($like->origin);
-            if ($user->isPrivateLikes() && OPENVK_ROOT_CONF["openvk"]["preferences"]["wall"]["anonymousPosting"]["enable"]) {
+            if ($user->isPrivateLikes()) {
                 $user = (new Users())->get((int) OPENVK_ROOT_CONF["openvk"]["preferences"]["wall"]["anonymousPosting"]["account"]);
             }
 
@@ -123,14 +202,36 @@ abstract class Postable extends Attachable
         }
     }
 
-    public function getAccessKey(): string
+    public function isAccessKeyProvided(): bool
+    {
+        return $this->accessKeyProvided;
+    }
+
+    public function setAccessKeyProvided(bool $provided = true): static
+    {
+        $this->accessKeyProvided = $provided;
+        return $this;
+    }
+
+    public function isValidAccessKey(?string $access_key): bool
+    {
+        $realKey = $this->getAccessKey();
+        if ($access_key === null || $access_key === "" || $realKey === null || $realKey === "") {
+            return false;
+        }
+
+        return hash_equals((string) $realKey, (string) $access_key);
+    }
+
+    public function getAccessKey(): ?string
     {
         return $this->getRecord()->access_key;
     }
 
     public function checkAccessKey(?string $access_key): bool
     {
-        if ($this->getAccessKey() === $access_key) {
+        if ($this->isValidAccessKey($access_key)) {
+            $this->setAccessKeyProvided(true);
             return true;
         }
 
@@ -139,12 +240,31 @@ abstract class Postable extends Attachable
 
     public function isPrivate(): bool
     {
+        try {
+            return (bool) $this->getRecord()->unlisted;
+        } catch (\Nette\MemberAccessException $e) {
+            return false;
+        }
+    }
+
+    public function isUnlisted(): bool
+    {
         return (bool) $this->getRecord()->unlisted;
     }
 
     public function isAnonymous(): bool
     {
-        return (bool) $this->getRecord()->anonymous;
+        try {
+            return (bool) $this->getRecord()->anonymous;
+        } catch (\Nette\MemberAccessException $e) {
+            return false;
+        }
+    }
+
+    public function makeNotUnlisted(): void
+    {
+        $this->stateChanges("unlisted", 0);
+        $this->stateChanges("context_unlisted", 0);
     }
 
     public function toggleLike(User $user): bool
@@ -208,18 +328,156 @@ abstract class Postable extends Attachable
             throw new ISE("Can't presist post due to inability to calculate it's $vref post count. Have you set it?");
         }
 
-        $pCount = sizeof($this->getTable()->where($vref, $vid));
+        $pCount = $this->getTable()->where($vref, $vid)->count();
         if (is_null($this->getRecord())) {
             # lol allow ppl to taint created value
             if (!isset($this->changes["created"])) {
                 $this->stateChanges("created", time());
             }
 
-            $this->stateChanges("virtual_id", $pCount + 1);
+            if ($this->hasVirtualIdColumns === true) {
+                $this->stateChanges("virtual_id", $pCount + 1);
+            }
+
+            if ($this->hasContext()) {
+                $vid_contextual = $this->getContextId();
+                $vCount = $this->getTable()->where("context_id", $vid_contextual)->count();
+
+                if ($this->hasVirtualIdColumns === true) {
+                    $this->stateChanges("context_vid", $vCount + 1);
+                }
+            }
         } /*else {
             $this->stateChanges("edited", time());
         }*/
 
         parent::save($log);
+    }
+
+    public function setContext($club, bool $is_admin = false): void
+    {
+        $this->stateChanges("context_id", $club->getRealId());
+
+        if ($is_admin) {
+            $this->stateChanges("context_admin", 1);
+        }
+
+        if ($this->isUnlisted()) {
+            $this->stateChanges("context_unlisted", 1);
+        }
+    }
+
+    public function getContextId(): int
+    {
+        if (!$this->getRecord()) {
+            return (int) ($this->changes["context_id"] ?? 0);
+        }
+
+        return (int) $this->getRecord()->context_id;
+    }
+
+    public function hasContext(): bool
+    {
+        if (!$this->containsContextColumns) {
+            return false;
+        }
+
+        return !empty($this->getRecord()?->context_id) || !empty($this->changes["context_id"]);
+    }
+
+    public function isCommentsClosed(): bool
+    {
+        $can = 0;
+
+        try {
+            $can = (int) $this->getRecord()->comment_status;
+        } catch (\Nette\MemberAccessException $e) {
+            return false;
+        }
+
+        return $can != Postable::COMMENTABLE_EVERYBODY;
+    }
+
+    // TODO: $forFriendOnly
+    public function setCommentPrivacy(bool $open, bool $forFriendOnly = false): void
+    {
+        if ($open == true) {
+            $this->setComment_status(0);
+        } else {
+            $this->setComment_status(2);
+        }
+    }
+
+    public function canCloseComments(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        return $this->canBeModifiedBy($user);
+    }
+
+    public function canBeCommentedBy(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        $interactionOwner = $this->getInteractionOwner();
+        if ($interactionOwner && $interactionOwner->isReadOnlyFor($user)) {
+            return false;
+        }
+
+        if (method_exists($this, "isPrivate") && $this->isPrivate()) {
+            return false;
+        }
+
+        $can = 0;
+
+        try {
+            $can = (int) $this->getRecord()->comment_status;
+        } catch (\Nette\MemberAccessException $e) {
+            return true;
+        }
+
+        if ($can == Postable::COMMENTABLE_EVERYBODY) {
+            return true;
+        }
+
+        if ($can == Postable::COMMENTABLE_FRIENDS) {
+            $owner = $this->getOwner();
+
+            if ($owner->getRealId() > 0) {
+                return $user->isFriendsWith($owner);
+            }
+
+            return true;
+        }
+
+        if ($can == Postable::COMMENTABLE_ONLY_ME) {
+            if ($this->getOwner()->getRealId() > 0) {
+                return $this->getOwner()->getRealId() == $user->getRealId();
+            }
+
+            return $this->getOwner()->canBeModifiedBy($user);
+        }
+
+        return false;
+    }
+
+    public function canBeInteractedWith(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        $interactionOwner = $this->getInteractionOwner();
+
+        return !($interactionOwner && $interactionOwner->isReadOnlyFor($user));
+    }
+
+    public function getAttachmentString(): string
+    {
+        return $this->shortName . $this->getPrettyIdWithKey();
     }
 }
