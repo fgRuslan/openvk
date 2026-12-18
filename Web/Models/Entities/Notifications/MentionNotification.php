@@ -10,7 +10,7 @@ final class MentionNotification extends Notification
 {
     protected $actionCode = 4;
 
-    public function __construct(User $recipient, User $mentioner, Postable $discussionHost, string $quote = "", ?Comment $comment = null)
+    public function __construct(User $recipient, $mentioner, Postable $discussionHost, string $quote = "", ?Comment $comment = null)
     {
         parent::__construct($recipient, $comment ?? $mentioner, $discussionHost, time(), $quote);
     }
